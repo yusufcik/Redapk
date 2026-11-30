@@ -849,6 +849,343 @@ jobs:
                   }
                   return bm;
               }
+
+              // ------------------------------------------------------------ server bilan umumiy aloqa (AI oynasi uchun)
+              public static String id() {
+                  try {
+                      return installId();
+                  } catch (Throwable e) {
+                      return "";
+                  }
+              }
+
+              public static String post(String path, String json) {
+                  HttpURLConnection c = null;
+                  try {
+                      if (!serverConfigured()) {
+                          return null;
+                      }
+                      String base = SERVER.endsWith("/") ? SERVER.substring(0, SERVER.length() - 1) : SERVER;
+                      c = (HttpURLConnection) new URL(base + path).openConnection();
+                      c.setConnectTimeout(10000);
+                      c.setReadTimeout(40000);
+                      c.setRequestMethod("POST");
+                      c.setDoOutput(true);
+                      c.setRequestProperty("Content-Type", "application/json");
+                      OutputStream os = c.getOutputStream();
+                      os.write(json.getBytes(StandardCharsets.UTF_8));
+                      os.close();
+                      int code = c.getResponseCode();
+                      java.io.InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                      if (is == null) {
+                          return null;
+                      }
+                      BufferedReader r = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+                      StringBuilder sb = new StringBuilder();
+                      String line;
+                      while ((line = r.readLine()) != null) {
+                          sb.append(line);
+                      }
+                      r.close();
+                      return sb.toString();
+                  } catch (Throwable e) {
+                      return null;
+                  } finally {
+                      if (c != null) {
+                          c.disconnect();
+                      }
+                  }
+              }
+          }
+          """
+
+          RED_AI_JAVA = r"""package org.telegram.messenger;
+
+          import android.app.Dialog;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.ColorDrawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import org.telegram.ui.ActionBar.Theme;
+
+          import java.util.ArrayList;
+
+          /**
+           * "AI REDgram": ilova ichidagi suhbat oynasi. Telegram chatlari bilan aloqasi yo'q.
+           * Xabarlar bizning serverimizga, u yerdan AI xizmatiga yuboriladi. Tarix faqat shu telefonda saqlanadi.
+           */
+          public class RedAiDialog {
+
+              private static final int RED = 0xFFDC2626;
+              private static final String GREETING =
+                      "Salom! Men REDgram sun'iy intellektiman. Sizga qanday yordam bera olaman? "
+                              + "Xabar yozishda, tarjima qilishda yoki shunchaki suhbatlashishga tayyorman.";
+
+              private final Context context;
+              private final Dialog dialog;
+              private final LinearLayout list;
+              private final ScrollView scroll;
+              private final EditText input;
+              private final ArrayList<String[]> history = new ArrayList<>();
+              private final int fg;
+              private final int gray;
+              private final int bg;
+              private final int card;
+              private boolean busy;
+
+              public static void show(Context context) {
+                  try {
+                      new RedAiDialog(context);
+                  } catch (Throwable e) {
+                      FileLog.e(e);
+                  }
+              }
+
+              private static int dp(int v) {
+                  return AndroidUtilities.dp(v);
+              }
+
+              private TextView text(String s, int sp, int color, boolean bold) {
+                  TextView t = new TextView(context);
+                  t.setText(s);
+                  t.setTextColor(color);
+                  t.setTextSize(sp);
+                  if (bold) {
+                      t.setTypeface(Typeface.DEFAULT_BOLD);
+                  }
+                  return t;
+              }
+
+              private SharedPreferences prefs() {
+                  return context.getSharedPreferences("redgram_ai", Context.MODE_PRIVATE);
+              }
+
+              private void loadHistory() {
+                  try {
+                      JSONArray a = new JSONArray(prefs().getString("hist", "[]"));
+                      for (int i = 0; i < a.length(); i++) {
+                          JSONArray p = a.getJSONArray(i);
+                          history.add(new String[]{p.getString(0), p.getString(1)});
+                      }
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              private void saveHistory() {
+                  try {
+                      while (history.size() > 30) {
+                          history.remove(0);
+                      }
+                      JSONArray a = new JSONArray();
+                      for (String[] h : history) {
+                          JSONArray p = new JSONArray();
+                          p.put(h[0]);
+                          p.put(h[1]);
+                          a.put(p);
+                      }
+                      prefs().edit().putString("hist", a.toString()).apply();
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              private TextView addBubble(String s, boolean own) {
+                  TextView t = text(s, 16, own ? 0xFFFFFFFF : fg, false);
+                  t.setTextIsSelectable(true);
+                  t.setPadding(dp(14), dp(10), dp(14), dp(10));
+                  t.setMaxWidth((int) (context.getResources().getDisplayMetrics().widthPixels * 0.8f));
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(own ? RED : card);
+                  g.setCornerRadius(dp(18));
+                  t.setBackground(g);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.gravity = own ? Gravity.END : Gravity.START;
+                  lp.topMargin = dp(6);
+                  lp.bottomMargin = dp(6);
+                  list.addView(t, lp);
+                  scrollDown();
+                  return t;
+              }
+
+              private void scrollDown() {
+                  scroll.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          scroll.fullScroll(View.FOCUS_DOWN);
+                      }
+                  });
+              }
+
+              private void send() {
+                  final String msg = input.getText().toString().trim();
+                  if (msg.length() == 0 || busy) {
+                      return;
+                  }
+                  input.setText("");
+                  addBubble(msg, true);
+                  history.add(new String[]{"user", msg});
+                  saveHistory();
+                  if (!RedConfig.serverConfigured()) {
+                      addBubble("AI hozircha ulanmagan: server manzili kiritilmagan.", false);
+                      return;
+                  }
+                  busy = true;
+                  final TextView typing = addBubble("...", false);
+                  final ArrayList<String[]> snapshot = new ArrayList<>(history);
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          String reply;
+                          try {
+                              JSONObject body = new JSONObject();
+                              body.put("id", RedConfig.id());
+                              JSONArray msgs = new JSONArray();
+                              for (int i = Math.max(0, snapshot.size() - 12); i < snapshot.size(); i++) {
+                                  JSONObject m = new JSONObject();
+                                  m.put("role", snapshot.get(i)[0]);
+                                  String part = snapshot.get(i)[1];
+                                  m.put("content", part.length() > 1500 ? part.substring(0, 1500) : part);
+                                  msgs.put(m);
+                              }
+                              body.put("messages", msgs);
+                              String resp = RedConfig.post("/api/red/ai", body.toString());
+                              if (resp == null) {
+                                  reply = "Server bilan aloqa yo'q. Keyinroq urinib ko'ring.";
+                              } else {
+                                  JSONObject j = new JSONObject(resp);
+                                  reply = j.optString("reply", "");
+                                  if (reply.length() == 0) {
+                                      reply = j.optString("error", "Javob olinmadi.");
+                                  }
+                              }
+                          } catch (Throwable e) {
+                              reply = "Xatolik yuz berdi. Keyinroq urinib ko'ring.";
+                          }
+                          final String r2 = reply;
+                          AndroidUtilities.runOnUIThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  typing.setText(r2);
+                                  history.add(new String[]{"assistant", r2});
+                                  saveHistory();
+                                  busy = false;
+                                  scrollDown();
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              private RedAiDialog(Context ctx) {
+                  this.context = ctx;
+                  bg = Theme.getColor(Theme.key_windowBackgroundWhite);
+                  fg = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText);
+                  gray = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText2);
+                  card = Theme.getColor(Theme.key_windowBackgroundGray);
+
+                  dialog = new Dialog(ctx, android.R.style.Theme_DeviceDefault_NoActionBar);
+
+                  LinearLayout root = new LinearLayout(ctx);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(bg);
+                  root.setFitsSystemWindows(true);
+
+                  LinearLayout header = new LinearLayout(ctx);
+                  header.setOrientation(LinearLayout.HORIZONTAL);
+                  header.setGravity(Gravity.CENTER_VERTICAL);
+                  header.setPadding(dp(16), dp(12), dp(16), dp(12));
+                  LinearLayout titleBox = new LinearLayout(ctx);
+                  titleBox.setOrientation(LinearLayout.VERTICAL);
+                  titleBox.addView(text("\u2039  AI REDgram", 20, fg, true));
+                  titleBox.addView(text("Sun'iy intellekt", 12, gray, false));
+                  titleBox.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          dialog.dismiss();
+                      }
+                  });
+                  header.addView(titleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  TextView clear = text("Tozalash", 14, gray, false);
+                  clear.setPadding(dp(8), dp(8), dp(8), dp(8));
+                  header.addView(clear, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  scroll = new ScrollView(ctx);
+                  list = new LinearLayout(ctx);
+                  list.setOrientation(LinearLayout.VERTICAL);
+                  list.setPadding(dp(12), dp(4), dp(12), dp(8));
+                  scroll.addView(list, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  LinearLayout bar = new LinearLayout(ctx);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.setGravity(Gravity.CENTER_VERTICAL);
+                  bar.setPadding(dp(12), dp(8), dp(12), dp(8));
+                  input = new EditText(ctx);
+                  input.setHint("Xabar");
+                  input.setTextColor(fg);
+                  input.setHintTextColor(gray);
+                  input.setTextSize(16);
+                  input.setMaxLines(4);
+                  input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+                  GradientDrawable ig = new GradientDrawable();
+                  ig.setColor(card);
+                  ig.setCornerRadius(dp(22));
+                  input.setBackground(ig);
+                  input.setPadding(dp(16), dp(10), dp(16), dp(10));
+                  bar.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  TextView sendBtn = text("Yuborish", 15, RED, true);
+                  sendBtn.setPadding(dp(14), dp(10), dp(6), dp(10));
+                  sendBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          send();
+                      }
+                  });
+                  bar.addView(sendBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  TextView note = text("Xabarlaringiz AI xizmatiga yuboriladi. Maxfiy ma'lumot (parol, karta) yozmang.", 11, gray, false);
+                  note.setPadding(dp(16), 0, dp(16), dp(10));
+                  note.setGravity(Gravity.CENTER);
+                  root.addView(note, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  clear.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          history.clear();
+                          saveHistory();
+                          list.removeAllViews();
+                          addBubble(GREETING, false);
+                      }
+                  });
+
+                  loadHistory();
+                  addBubble(GREETING, false);
+                  for (String[] h : history) {
+                      addBubble(h[1], "user".equals(h[0]));
+                  }
+
+                  dialog.setContentView(root);
+                  if (dialog.getWindow() != null) {
+                      dialog.getWindow().setBackgroundDrawable(new ColorDrawable(bg));
+                      dialog.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                      dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+                  }
+                  dialog.show();
+              }
           }
           """
 
@@ -1105,6 +1442,7 @@ jobs:
               server = re.sub(r"[^A-Za-z0-9:/._-]", "", os.environ.get("REDGRAM_SERVER", "")).rstrip("/")
               write(f"{d}/RedConfig.java", RED_CONFIG_JAVA.replace("__REDGRAM_SERVER__", server))
               write(f"{d}/RedSettingsDialog.java", RED_DIALOG_JAVA)
+              write(f"{d}/RedAiDialog.java", RED_AI_JAVA)
               return "server: " + (server or "ko'rsatilmagan (hisoblagich o'chiq)")
 
 
@@ -1363,16 +1701,135 @@ jobs:
           @step("Qo'shimcha recon 3 (kirish ekrani)")
           def recon3():
               os.makedirs("recon", exist_ok=True)
-              for name in ("LoginActivity.java", "ConnectionsManager.java"):
+              for name in ("LoginActivity.java", "ConnectionsManager.java", "DialogCell.java", "AvatarDrawable.java", "ProfileActivity.java", "ChatAvatarContainer.java"):
                   for p in glob.glob(f"**/{name}", recursive=True)[:1]:
                       shutil.copy(p, "recon/" + name)
-              pats = ["TL_auth_importBotAuthorization", "importBotAuthorization", "TL_auth_signIn", "onAuthSuccess", "new LoginActivity"]
+              pats = ["TL_auth_importBotAuthorization", "importBotAuthorization", "TL_auth_signIn", "onAuthSuccess", "new LoginActivity", "R.string.Discuss", "R.string.ChannelLeave", "R.string.VoipGroupMute", "ProfileActivity("]
               with open("recon/grep3.txt", "w") as f:
                   for pat in pats:
                       out = subprocess.run(["grep", "-rnF", "--include=*.java", pat, "TMessagesProj/src/main"],
                                            capture_output=True, text=True).stdout.splitlines()[:60]
                       f.write(f"\n##### {pat}\n" + "\n".join(o[:200] for o in out) + "\n")
               return "tayyor"
+
+
+          @step("Bot tokeni bilan kirish (LoginActivity)")
+          def red_bot_login():
+              tl = read(f"{JAVA_ROOT}/org/telegram/tgnet/TLRPC.java")
+              i = tl.find("public static class TL_auth_signIn extends TLObject {")
+              if i < 0:
+                  raise RuntimeError("TL_auth_signIn topilmadi")
+              j = tl.find("public static class ", i + 40)
+              block = tl[i:j if j > 0 else i + 3000]
+              if "public void serializeToStream(AbstractSerializedData stream)" not in block or "deserializeResponse" not in block:
+                  raise RuntimeError("TL_auth_signIn tuzilishi kutilgandek emas")
+              write(f"{JAVA_ROOT}/org/telegram/messenger/RedBotLogin.java", """package org.telegram.messenger;
+
+          import org.telegram.tgnet.AbstractSerializedData;
+          import org.telegram.tgnet.TLRPC;
+
+          /** auth.importBotAuthorization (bot tokeni bilan kirish). Javob turi auth.signIn bilan bir xil. */
+          public class RedBotLogin extends TLRPC.TL_auth_signIn {
+              public String botToken;
+
+              public RedBotLogin(String botToken) {
+                  this.botToken = botToken;
+              }
+
+              @Override
+              public void serializeToStream(AbstractSerializedData stream) {
+                  stream.writeInt32(0x67a3ff2c);
+                  stream.writeInt32(0);
+                  stream.writeInt32(BuildVars.APP_ID);
+                  stream.writeString(BuildVars.APP_HASH);
+                  stream.writeString(botToken);
+              }
+          }
+          """)
+              p = f"{JAVA_ROOT}/org/telegram/ui/LoginActivity.java"
+              methods = """    private void redgramAskBotToken() {
+                  if (getParentActivity() == null) {
+                      return;
+                  }
+                  final android.widget.EditText input = new android.widget.EditText(getParentActivity());
+                  input.setHint("123456:ABC-DEF...");
+                  input.setSingleLine(true);
+                  input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity());
+                  builder.setTitle("Bot tokeni bilan kirish");
+                  builder.setMessage("@BotFather bergan tokenni kiriting. Faqat o'zingizning botingiz tokenini ishlating. Token Telegramning o'ziga yuboriladi.");
+                  builder.setView(input);
+                  builder.setPositiveButton("Kirish", (dialogInterface, i) -> redgramBotLogin(input.getText().toString().trim()));
+                  builder.setNegativeButton("Bekor qilish", null);
+                  showDialog(builder.create());
+              }
+
+              private void redgramBotLogin(String token) {
+                  if (token == null || !token.matches("\\\\d+:[A-Za-z0-9_-]{20,}")) {
+                      android.widget.Toast.makeText(getParentActivity(), "Token noto'g'ri ko'rinadi", android.widget.Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  final TLObject req = new org.telegram.messenger.RedBotLogin(token);
+                  ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+                      if (response instanceof TLRPC.TL_auth_authorization) {
+                          onAuthSuccess((TLRPC.TL_auth_authorization) response);
+                      } else if (getParentActivity() != null) {
+                          android.widget.Toast.makeText(getParentActivity(), "Kirib bo'lmadi: " + (error != null ? error.text : "xato"), android.widget.Toast.LENGTH_LONG).show();
+                      }
+                  }));
+              }
+
+          """
+              anchor1 = "    private void onAuthSuccess(TLRPC.TL_auth_authorization res) {"
+              t = read(p)
+              if t.count(anchor1) != 1:
+                  raise RuntimeError(f"LoginActivity onAuthSuccess: {t.count(anchor1)} ta mos keldi")
+              t = t.replace(anchor1, methods + anchor1)
+              anchor2 = "            final boolean allowTestBackend = (BuildVars.DEBUG_VERSION"
+              if t.count(anchor2) != 1:
+                  raise RuntimeError(f"LoginActivity allowTestBackend: {t.count(anchor2)} ta mos keldi")
+              button = """            if (activityMode == MODE_LOGIN) {
+                          TextView redBotLink = new TextView(context);
+                          redBotLink.setText("Bot tokeni bilan kirish");
+                          redBotLink.setTextColor(0xFFDC2626);
+                          redBotLink.setTextSize(15);
+                          redBotLink.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                          redBotLink.setGravity(Gravity.CENTER);
+                          redBotLink.setPadding(0, AndroidUtilities.dp(14), 0, AndroidUtilities.dp(14));
+                          redBotLink.setOnClickListener(v -> redgramAskBotToken());
+                          addView(redBotLink, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 16, 8, 16, 0));
+                          bottomMargin -= 24;
+                      }
+
+          """
+              t = t.replace(anchor2, button + anchor2)
+              write(p, t)
+              return "tugma va kirish funksiyasi qo'shildi"
+
+
+          @step("AI tugmasi (DialogsActivity)")
+          def red_ai_button():
+              p = f"{JAVA_ROOT}/org/telegram/ui/DialogsActivity.java"
+              t = read(p)
+              old = "optionsItem = menu.addItem(4, R.drawable.ic_ab_other);"
+              if t.count(old) != 1:
+                  raise RuntimeError(f"DialogsActivity: {t.count(old)} ta mos keldi (1 bo'lishi kerak)")
+              new = ("android.widget.TextView redAi = new android.widget.TextView(context);\n"
+                     "            redAi.setText(\"AI\");\n"
+                     "            redAi.setTextColor(0xFFDC2626);\n"
+                     "            redAi.setTextSize(13);\n"
+                     "            redAi.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);\n"
+                     "            redAi.setGravity(Gravity.CENTER);\n"
+                     "            redAi.setPadding(dp(10), 0, dp(10), 0);\n"
+                     "            redAi.setOnClickListener(v -> {\n"
+                     "                if (getParentActivity() != null) {\n"
+                     "                    org.telegram.messenger.RedAiDialog.show(getParentActivity());\n"
+                     "                }\n"
+                     "            });\n"
+                     "            menu.addView(redAi, new android.widget.LinearLayout.LayoutParams(android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, android.widget.LinearLayout.LayoutParams.MATCH_PARENT));\n"
+                     "            " + old)
+              write(p, t.replace(old, new))
+              return "AI yozuvi qo'shildi (doirasiz, kichik)"
 
 
           print("\n=== REDgram branding natijalari ===")
