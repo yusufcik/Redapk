@@ -1,0 +1,2600 @@
+name: Build REDgram AAB
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Free up disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/local/lib/android/sdk/ndk/25.* /usr/local/lib/android/sdk/ndk/26.* /usr/local/lib/android/sdk/ndk/27.*
+          sudo docker image prune --all --force
+          df -h /
+
+      - name: Checkout Telegram source
+        uses: actions/checkout@v4
+        with:
+          repository: DrKLO/Telegram
+          # Barqaror bo'lishi uchun: GitHub > Settings > Variables > Actions ga
+          # TG_REF nomli o'zgaruvchi qo'shing va qiymatiga commit SHA yozing.
+          # Bo'sh bo'lsa master ishlatiladi.
+          ref: ${{ vars.TG_REF || 'master' }}
+          submodules: recursive
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+          cache: gradle
+
+      - name: Accept Android licenses
+        run: |
+          mkdir -p "$ANDROID_HOME/licenses"
+          echo -e "\n24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$ANDROID_HOME/licenses/android-sdk-license"
+          echo -e "\nd56f5187479451eabf01fb78af6dfcb131a6481e" >> "$ANDROID_HOME/licenses/android-sdk-license"
+
+      - name: Install Android SDK components
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$SDKM" "platform-tools"
+          "$SDKM" "platforms;android-35"
+          "$SDKM" "build-tools;35.0.0"
+          "$SDKM" "ndk;21.4.7075529"
+          "$SDKM" "cmake;3.10.2.4988404"
+          "$SDKM" --list_installed
+
+      - name: Set Telegram API keys
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          if [ -z "$TG_API_ID" ] || [ -z "$TG_API_HASH" ]; then
+            echo "TG_API_ID yoki TG_API_HASH GitHub Secrets'da yo'q"
+            exit 1
+          fi
+
+          FILE="TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java"
+          sed -i "s/APP_ID = [0-9]*;/APP_ID = $TG_API_ID;/" "$FILE"
+          sed -i "s/APP_HASH = \".*\";/APP_HASH = \"$TG_API_HASH\";/" "$FILE"
+
+          grep -E "APP_ID = $TG_API_ID;" "$FILE" || { echo "APP_ID almashmadi"; exit 1; }
+          grep -q "APP_HASH = \"$TG_API_HASH\";" "$FILE" || { echo "APP_HASH almashmadi"; exit 1; }
+
+      - name: Apply REDgram branding (name, icon, splash, red theme, features, hats)
+        env:
+          REDGRAM_SERVER: ${{ vars.REDGRAM_SERVER }}
+          REDGRAM_CRASHLOG: ${{ vars.REDGRAM_CRASHLOG }}
+        run: |
+          pip install pillow numpy --quiet
+          python3 - <<'PYEOF'
+          #!/usr/bin/env python3
+          """
+          REDgram branding (build.yml ichida).
+
+          Hech qachon build'ni yiqitmaydi: har bir qadam alohida, topilmasa OGOHLANTIRISH
+          yozadi va davom etadi. Oxirida natijalar jadvali chiqadi.
+          Shuningdek `recon/` papkasiga kerakli manba fayllarni nusxalaydi (keyingi bosqich uchun).
+          """
+          import base64
+          import glob
+          import io
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+
+          JAVA_ROOT = "TMessagesProj/src/main/java"
+          RES_ROOT = "TMessagesProj/src/main/res"
+          RESULTS = []
+          ICON_B64 = """
+          UklGRvQTAABXRUJQVlA4IOgTAADQaACdASpAAUABPpFCnEslo6YnpfJqSPASCWNuu8mUP+BxMTAvevDPHXte+nHcZ88Fp4m9CL+7
+          e7qv83vA7+u9FXhUeOoal0XfXZC+9fzwrPWTCy5Lv88quQvvk3IlFy2VOjiCsM1uYBVp/4AwnX7I229Ef8h70ZykwkRmlTAU862+
+          wxx0iT955FjLaEPdDmEx5HDTnT/iliBrOataXxNH30JhkGpn4gZZU8eqqOrAQpYyrxWx48mGNIyV+RLQYhWxWKm9nYjCbS5Z6S8u
+          KcpZPR0Blw2wIu3X+fUviLgQPGgqOkQ2IumB9oir0jkoz0NSYjmqXMPZFZEijX/7D//84CEv/f91Scf+jwrW8jIoNNl7ujxPNhPF
+          QwmuCalbNNKWXbLoEIF66H7+Q5+H+UEf/+pMTbjsJqu3/V+nHxpR8kPn1qxKnufMQcmK6Qd36wBklqR8C/2N7XP/nWb1nPOI9fqX
+          HQOL/lsDKGdCWvoz9EUWazVapFk8i5FgsAPlynaESF0oI5Fk1gPNzXRpNWzivcvp1O+TkS1Yp8HCtfHc/gSVvQaG/kIX802r+Tnb
+          dgFoAnbdtOJMFIuOX64CDCoUy5QahsPEPCRBBTUUn92qPx/sk/PQ2FB5PORfn09d7tp5xZC4H5xhRDv+W6sMka2xycu2mgfGry4d
+          aDeHfeEhlxm6YtRaucw6dQjqSBFu+hFeN83tKLGBH6EbY/NIyEKEG0de7qkAp2jUZlRnm2E1dR9IAZUVDM6PMkVUzRYOdxkgt22W
+          7OgymuVRdpgPUsQbAjPbX8pVjl+vzU8mTJhAvXH9fDDQdFQgNLZpy9/rH6QojUj//TQ/UPvPtDP3qDHiXssqX7AjjntBHxWdvxlW
+          qZeGUrYUk0gtKQfIGj1n3CzxL8rfdEtSxHFgMQK2Wm9oB9IsHjSE4JrX41pyV3rJVlAjzEwz/q2Tn6J0RX/LXzSredyvJVc+kTIn
+          3Ch2y2msFsAuhGBWoFEEK1KVa7AuMvzQ8uGDIExdgJX1bjMlj4Vux/0uO2fDf2l/uBhwAwl6+XRsSDmF7CISqniRWpTJSVxg8usA
+          EPFSkDp3oDXqjhCAQ3XG/akLjaqGgrownc2982hxYFYh3UT6VdFiqlXQAP76M6Tuy0U/w45g+A56zSK9bJ/Lgw5mXawdZhyN40mV
+          j7rG06N4HgWhp5v/f5GiwFfbppOO7BUM9bjeQ4GxHeJb6/mS4wPRvUPOSOmXTKdr/3sL9lY16X0L+jeIQGKXYONmxSEdPST+zVG/
+          g1WIWgjMyUSU53V2WJ5YrF2iN8e1O6RMNexG0tqFJZPPBXpVScu/coJZ/wc2iMSU887J+ErP3MEuGi0p9Jg5Nel6AZhLH8J7A6CY
+          ORzGDf8JD0fSH4vzQYfz26RnmvNZQy/l4VPsAQq2njkfbJOJmHMXOStrjx+oH8xLtnd30ElKN2pNIITwpUMFyIeGubfIm9mf1uMl
+          Qjjc9UJBsAnsAD4f4DV7T1Zy2sF/yEoMEq6V7DxZsohZ9xIa2sqy4meFF+qIo7zU3td74QsfpoPiiAMIWOQd/4SRZwesjp/5auli
+          8r97UdvzqEVTIJ3ixjakFbjWWoE+ioF1NaTUwf3pJxzm0fPvLT+dnQY9v4TRNa99iI5GgtkhZFu0xDM+IxaWJQf+AiSFt4ogfMeV
+          9vmMLGIxIYN07Bs2REPwCJ8MD1F2Ngv8iRp5tZJkWwlYed7eQQ68muvdcYp144R80P2zNmHvbJYpnOlU+Bt8BM0RV0fzA4hX9kUZ
+          p1neTxx+KHUTkRAuvHNZr3a9jkkLk6BnGMpzq93AyeI+yAJrfZjYBdQdVeVRXt3K9CFL2yzsMGk3yFjEDsDvlsbNclWTjYB9fpk4
+          aIc0SQhdXYNCPITPJ8i9EXsJW69RxoWjKuf8bO/QBbz6rKz6AywrItg30LSDTV930LbGLxws8au0/G6Q8iOptw7yRVDY2lzO0OEU
+          VLVhSaI5d84uajm1MFXv5MLsUnb2vdiUlNg9ZG+ynVOKJHxeccSL/3ZoP04XOgIkcdc3Rhjll9d5bMzYxWZm8tE+011mI5/jsFDD
+          RlS0BgsjoPrRFiyO1ajwx1NWE30IEWR1RaWGbWbdjXy+vqAHyWkt9BsILF8CtxvplVPL4yZP6IfTTg+kbbMzQY+Cxtnf6PRT9ppS
+          Pr4U1alPJDbbWKowl3zQMovbVQ1UUahWW+DAD9wkJnu01SirmDQiWxiw/ofVQYm+OOceVqpz3jTqaZxecX2CTo5utXJbbqD6HV+y
+          DOvDFbEWAA0KS87pqBVa0EpoMKhHHMxaNbs4SF5vC6y8MY6z1CYGlLvtKYaCGyL3xh0L5izHzgoLGGQAQz7XIYSqz7zx1hH0DDhE
+          K9bBsdFvwBgQOvia3XcjimJfQoPFzjZxE1VyKaZLxWN4/Drse0qe6+7Ari7oVgZJ2s/dEpiWPquVMb2YFNanF8lx9w7KovOshSwH
+          IWnt4bBuCWJNGCt9AMdyk0C7ph3vS6PwK3yjlqNkmSLloDqMNctStk7Ifa6iyC6ysMbVuzsFsxMqzT/N09LrxBQHtYymADLoHqLB
+          pDBn7Y4VwcP5O7H8s8PHJU8TPiCk9Ehkf7Y97DVPZYoZP0C5WZSOkjUiEzK8qXumN68nZQ0CMxvfX6pSACx/ngZo4MOeuADuwbUh
+          bs0l2U4YctVYtgIMjLvWXHVzGTn1CxswV1eSdylmLTm1nY7tnlKfvTbRlJ+3AwaHjawuv/HAVdkFnR1XHk4aaK2C1ztic+wJSlSf
+          zocS8MmJr50jOd1ZrBxi4ytVsn6YL5vnUCf+VTRNnOW74A3oN9Nr6WwUyG7qybBnXuZfS0Ne5ohnaDbxrS8/QFgBTEokZff63aqZ
+          FM94FGA8AbsqqMfiG8GusY35D9BuXPNXY6hWsSX3yug5AzRYT5kZitqwqMNrNBl7nD/Kuhk+tQl5fd8i2gjm1OSwcyjM4jhKA6hT
+          CCinxaE+4M4Lh6LFHdmCI2eFntpxto7VcbWHVmTSSO+Hdepu5aYfc+3+9QG78w3mrMNjZ+Hzu+Lg0dreokUPqV0NnODfS2qn5zqr
+          J4lrv1EDAfwiolNl8ct6DFVDuJjCQmGtLPPQ5SmShPp8NTq0w8qQqLpTBC3fMZcvchR+bhiZuu3MwB5VwOwlUfQpQG/2BJCw7MrX
+          YeE+oom8QxPD076QZ+SvIP3Yzin7iOqF3YQwH5fZfUJC0/xdaoveMLdDGXxGpeaI2DFJfOuLGeJVqBuSLGsVEqEKs5xLAoJ32+0k
+          c4WidnYgantfezg3r0DZo0UFdndT+zeNlFz7JXLno6uqMeHK0Y5zReqHvSB68jN6HBfAALdjgZFP0TjVx77MyclN8QZEWTn5hzrP
+          K3cKWQWfMs0TlkNHte6RR8TQsFOj5XtiLuN7CNN+08v7NCrm0zDBUWaXEkv7bDACsGRraRKoqGx9aWDMzJjOiLFftgZ/p01h+NVn
+          2OHESV9pN5twdKz2pEJ6BoDDfHFlUL7WVOqov0eYrUZJLPyjcElJrDtJCWTI7prL6zPF0uAXGdB0vcrWM1sPlG+FjgaEIaDkYgsB
+          s7htmKVLZ4kytwlVzO42EtYoXu/I95duVdxGlq4cTvEPgAPCo3oJ6TIfOb6v09KgzskE43WYaYh07DzTae7SjddD2M7NgNuyc0k7
+          kLqphzBEOQpHLsYLm88SL7HVZUf6wVAtD8rrEidV07+OrVRTFInngTWFXlKXuW+kMibr/9JM5ke7cJI0shWclK5byWyOyPqeKBrt
+          br8kjRcajqKRNjHLUAqx8UEpGeOnAZwqNDKEApYGVRD809/SXrRMpHHZfuuZoDJLOhvcKRQxeFqtH+syDMXSL9epvacMoizQFF8G
+          Yr0Z1v4/yawvO/EN6n12eZ763CTYuE7ZMtiP5cXSHgcKhihcJTgOxd5IPePc8UaZtCUgJgpIgNrQble1cFi/SFxYk5LwdRcR+560
+          sihZST40SbH5N5swd4VOYKtnQNJRlYvjCV8iqjiZbss9jJAqfBAKkXAazaJ7vuiFdKsA8Jj2wyuP1YuHlnzK/3H7HuMclEniTdUR
+          dPn4aW6yWwU2UurpMWWm8YPPf157IeaxisWOkdfiXVOLqZbFDJc2yS9/Xa2ycEcm5fBygexjkXl7s7AYdMTFFTt5TZOUBLt34R/L
+          qA8IosJTIxsNKdWS3Qq1BDaOc8Y9lk9SksgqZO41ZsGexLLwX6W234oL7+OT94zug9nz185AaUX4a00jhjueETmaFGFYPKehS48D
+          ljGxcI1nvXy4Jz7Pf8IiV9nWpGpjudkWu89bVlnmvOP36BrY7CZsQGOokeSAUYClc6keZSWeRxtO8PLBayXH6j5WoS3yIAjls5Gk
+          te/sn4oHj51pe6SsQ9g3wJYyJRXiiqnFLFRQaZu79vW3ZjpYnZwIsCf2qmx1u5WOO0/VHV6ejeEHqTIK8F9Op9Ac5oWX5QIEfElO
+          xqKBoeQsNLX0lHrudgdDdtXfvDaKjvFVhbu4HJEHieEPDsB9v3ncb+sVry4vo53CXL5fhwSGb4FMebIEnwYT1K5zKq/FCqxTBFMC
+          ZwC74cm5yhRYYJgURTq6JM7XlKzIfFuLMoA55hUP3/b8GXKG+mI4+Qg1e6j73ZcVlCrfIb6rSzSaNkNrWIhOpN1LNmZcVEDn0xf1
+          blVuUI7fxV2s3qpj6j8ZBsg4jYgZ0Row+H+zM7Z0uDm77QyUaXyL3+ZISHEdNBAzvjhVczPj55sbFioEFl0FxswC071Up6tX7rS5
+          xZAmk1d/iOLRb/NQ+KrvJlyTMSsDj+E7E8dRTSOiD7LBEi/oitexoLdpZiLXlXo54N0ymcgdjSjSlCavvsd5Evq+J0nCOCHI2Fyn
+          78qCbzfnlhEflL6aYE8pTTQiJzC2FGhUa/io0Q7Vr93moUWOQgYE/1QTetGDkuz+BhpTWE4G1HhLqN4FQbX+OSLfo4vO9vV4aU7b
+          tvmQ/bsI2OWa15xY4Qx+tXmKeftwResh4+gdk2uBpScYLZTKwf3RalvLdc2nkULgEakg7wMwOoZ0Z7xw0Kdl6q0KJKTBfdOqLTMB
+          v92pdWwaNfGG3F0q67mdrTma+EG8QRGnXV3qvsjCbrvIFfmOVM9JMgQbpCE+r5h90SiT4VZmPG2YoyBGLM4jbsfehJ8hdVTd+EW3
+          iXk4zhVzBFcIjO3+NTTLEWFEP9G+BLWfu/q64ZZxuMgJptTPU3UC2+yHRFGreLJjHuMhp3UXdlUgDuiGC0cXOjvMX7z54q+Wwavo
+          621vP3fnHhNVJTy9KpDa6NBbovolJjACWbqZCh+W/CaDXfeciLFVPgHT0BoVF5wUXWPS56RfxbzS9FVoCtaEG1sykubR7Wbk8fXb
+          KM/qER1AWlBwng4zQEqjaEBlxE72SzCSwJ3fUqWuO+47C7UIRCtbgbGj0Xt9KxpinFK6/GvecQUztFdxMozKLUaL06uEbTjGRJeU
+          aWqZLPNYTI0HBPTarKRQg5SkdWJWXoOX0WomHX6qeOy5fp8J5U+AKD1MAB4xOrVt+kT6aTc5QqOHyI16eNziXjjCFxXZiX31uBzz
+          YBuy7r1+qau/JdJjsWVNgti25N2twN65jbShVvtC7SL+Mo+Ach10H0kNEfkoZTYY1ATi38PECORW/j37Jm/5NQ6Z3DwSmKAy0Mwl
+          BKl0+yDec0pvnsl+LdxXsANJBkn+o2Tl3Bjk4cW3XiJmdnp1ArXorFbjcVRt+Ookv2n/CXsgFj60U8FPSpk+Infuv+1BG3DcaKnW
+          jNK8ORvntgu8mZnFrfOYC7zK4AYfDh/Es7GDpZTTyxnD3070XxYnKBe7JUY1hAFrZ8/ItTjHKBqPjpx6SLJIuZ1mQEaJQNrxpevW
+          g2YtflEYVQo2tGzcGUvkAAZwRjCLrFdb6D8Me+l/lwa3H8bCcdSQIllVeDO7ylr/5gZj5WtZ4ickJL1psz9sQaiHo89Kf1Pzpt6v
+          M1h+yxU4XHxEi2/smnGUHre/K5ihR37aUnaA6qvQIFfMGGHvOue/vRI8oWY0aQociiSlmF1O1/hWw/ZgR6BnmhR4bggY3uZOMN9a
+          LobuMMkAAgPzsch1JKm3EGiQrCf4Ed32207Xc/fJUrfbJswk+lQmARGxkde65CoNBwB0uNqtJtNvRTp5DoyIeeMONk8TH3mOFxLW
+          25+pyHdnJlFLzFCBS6WRG9lmD3sWi3jczO3lbNoL9bphwm/zFrxkPIPVFSYEyl4TEn5eUVlCIX2SZe0LC1+8x2QxDQWL8zZZwuWw
+          8OSub89NPKp+bR5ggj6iAD71t2A6kPjp3ykj+ig1FCyOdepgiqnkX7qDlgRrFsedTmL7/0nbdbdR7ON9jNCFgOlXBPkCie0Pz+GY
+          bTGqg2X76zm2c+m12ANEWvuZLCIdQ+2ZbzCQxhvZ8Bzf4gQf8PKwNXzAiKgrm4HJ7JFl6cznYATq9nlGv6aIum1tyHn9btegXyg5
+          6pZvK4NS/68T6ZNLRS3bkrUY6tGzmfXQJNlRoH/+8ZL50rYKSCvGo2eTAJxztvOoMIQAYLcC8VjVno26NwsqAhiYJ2HZfvCymjkH
+          uC1iwU46gVRCeOeQ4cm7gIDwclaYSJKLCCw/fVD2RrCYjnDP02TXBn77/v3NvPLWcK+89eObzSZUGfKeClrAek+Y43gCnkPNo+zk
+          VwefuWZReaMeqk0Nq66T5/icrYKhlVrrWt6oGg6PfMoW5RlhsRjM86jKbZ+CbSCUU+3uQre9+QAA3TBQDjE1HbK6hNMHaevUqIts
+          NhSHk5iOCfIU9Usfk4sgAA==
+          """
+          PLANE_B64 = """
+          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
+          """
+
+
+          def step(name):
+              def deco(fn):
+                  try:
+                      msg = fn()
+                      RESULTS.append((name, "OK", msg or ""))
+                  except Exception as e:  # noqa: BLE001
+                      RESULTS.append((name, "OGOHLANTIRISH", f"{type(e).__name__}: {e}"))
+                  return fn
+              return deco
+
+
+          def read(path):
+              with open(path, encoding="utf-8") as f:
+                  return f.read()
+
+
+          def write(path, text):
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(text)
+
+
+          # ------------------------------------------------------------------ 0. asl (o'zgartirilmagan) manba nusxalari - keyingi bosqich uchun manba nusxalari
+          @step("Manba fayllar nusxasi (recon)")
+          def recon():
+              os.makedirs("recon", exist_ok=True)
+              keep = ["org/telegram/ui/SettingsActivity.java", "org/telegram/ui/DialogsActivity.java",
+                      "org/telegram/ui/ActionBar/Theme.java", "org/telegram/messenger/MessagesController.java",
+                      "org/telegram/messenger/MessagesStorage.java", "org/telegram/ui/Cells/ChatMessageCell.java",
+                      "org/telegram/messenger/LocaleController.java", "org/telegram/messenger/MessageObject.java",
+                      "org/telegram/messenger/SendMessagesHelper.java", "org/telegram/messenger/NotificationsController.java",
+                      "org/telegram/ui/ActionBar/BaseFragment.java", "org/telegram/ui/ChatActivity.java",
+                      "org/telegram/ui/LaunchActivity.java", "org/telegram/messenger/ApplicationLoader.java",
+                      "org/telegram/ui/Components/ProfileActionsView.java"]
+              for rel in keep:
+                  s = f"{JAVA_ROOT}/{rel}"
+                  if os.path.exists(s):
+                      shutil.copy(s, "recon/" + os.path.basename(rel))
+              for p in glob.glob("**/src/main/res/values*/styles.xml", recursive=True):
+                  shutil.copy(p, "recon/" + p.replace("/", "_"))
+              for p in glob.glob("**/src/main/AndroidManifest.xml", recursive=True):
+                  shutil.copy(p, "recon/" + p.replace("/", "_"))
+              with open("recon/files.txt", "w") as f:
+                  for p in sorted(glob.glob("**/res/**/*launcher*", recursive=True)):
+                      f.write(p + "\n")
+              pats = ["TL_account_updateStatus", "TL_updateDeleteMessages", "TL_updateEditMessage",
+                      "TL_updateEditChannelMessage", "TL_updateDeleteChannelMessages", "applicationIdSuffix",
+                      "ic_launcher_dr", "windowSplashScreen", "intro_tg_plane", "setDefaultUncaughtExceptionHandler"]
+              with open("recon/grep.txt", "w") as f:
+                  for pat in pats:
+                      out = subprocess.run(["grep", "-rn", "--include=*.java", "--include=*.gradle", "--include=*.xml", pat, "."],
+                                           capture_output=True, text=True).stdout.splitlines()[:40]
+                      f.write(f"\n##### {pat}\n" + "\n".join(out) + "\n")
+              sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+              write("recon/commit.txt", sha + "\n")
+              return f"Telegram commit: {sha[:10]}"
+
+
+          # ------------------------------------------------------------------ 1. nom
+          @step("Ilova nomi (REDgram)")
+          def app_name():
+              # a) strings.xml
+              for p in glob.glob("**/src/main/res/values/strings.xml", recursive=True):
+                  t = read(p)
+                  n = t.replace(">Telegram<", ">REDgram<")
+                  if n != t:
+                      write(p, n)
+              # b) Java: serverdan keladigan tarjima o'rniga to'g'ridan-to'g'ri "REDgram"
+              pat = re.compile(
+                  r'(?:LocaleController\.)?getString\(\s*(?:"AppName"\s*,\s*)?R\.string\.AppName\s*\)')
+              total = 0
+              for p in glob.glob(f"{JAVA_ROOT}/**/*.java", recursive=True):
+                  t = read(p)
+                  n, c = pat.subn('"REDgram"', t)
+                  if c:
+                      write(p, n)
+                      total += c
+              if total == 0:
+                  raise RuntimeError("AppName ishlatilgan joy topilmadi (recon ga qarang)")
+              return f"{total} joyda almashtirildi"
+
+
+          # ------------------------------------------------------------------ 2. ikonka
+          @step("Ilova ikonkasi")
+          def icons():
+              from PIL import Image, ImageDraw
+              src = Image.open(io.BytesIO(base64.b64decode(ICON_B64))).convert("RGB")
+              bg = (15, 18, 23)
+
+              def fit(size, round_mask=False):
+                  im = src.resize((size, size), Image.LANCZOS).convert("RGBA")
+                  if round_mask:
+                      m = Image.new("L", (size * 4, size * 4), 0)
+                      ImageDraw.Draw(m).ellipse([0, 0, size * 4 - 1, size * 4 - 1], fill=255)
+                      im.putalpha(m.resize((size, size), Image.LANCZOS))
+                  return im
+
+              changed = 0
+              for p in glob.glob("**/res/mipmap-*/ic_launcher*", recursive=True):
+                  if "anydpi" in p or not p.lower().endswith((".png", ".webp")):
+                      continue
+                  try:
+                      size = Image.open(p).size[0]
+                  except Exception:  # noqa: BLE001
+                      continue
+                  im = fit(size, "round" in os.path.basename(p))
+                  fmt = "WEBP" if p.lower().endswith(".webp") else "PNG"
+                  im.save(p, fmt)
+                  changed += 1
+
+              # adaptive ikonka (Android 8+): fon rangi + o'rtaga joylangan rasm
+              res = f"{RES_ROOT}"
+              os.makedirs(f"{res}/drawable-nodpi", exist_ok=True)
+              canvas = Image.new("RGBA", (432, 432), (0, 0, 0, 0))
+              sz = int(432 * 0.74)
+              inner = src.resize((sz, sz), Image.LANCZOS).convert("RGBA")
+              off = (432 - inner.size[0]) // 2
+              canvas.alpha_composite(inner, (off, off))
+              canvas.save(f"{res}/drawable-nodpi/redgram_icon_fg.png")
+              os.makedirs(f"{res}/values", exist_ok=True)
+              write(f"{res}/values/redgram_colors.xml",
+                    '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+                    f'    <color name="redgram_icon_bg">#{bg[0]:02X}{bg[1]:02X}{bg[2]:02X}</color>\n</resources>\n')
+              adaptive = ('<?xml version="1.0" encoding="utf-8"?>\n'
+                          '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                          '    <background android:drawable="@color/redgram_icon_bg"/>\n'
+                          '    <foreground android:drawable="@drawable/redgram_icon_fg"/>\n'
+                          '</adaptive-icon>\n')
+              xml_n = 0
+              for p in glob.glob("**/res/mipmap-anydpi*/ic_launcher*.xml", recursive=True):
+                  write(p, adaptive)
+                  xml_n += 1
+              if changed == 0 and xml_n == 0:
+                  raise RuntimeError("ic_launcher fayllari topilmadi (recon/files.txt ga qarang)")
+              return f"{changed} ta rasm, {xml_n} ta adaptive xml"
+
+
+          # ------------------------------------------------------------------ 3. kirish ekrani
+          @step("Kirish ekrani (Xush Kelibsiz)")
+          def splash():
+              os.makedirs(f"{RES_ROOT}/drawable-nodpi", exist_ok=True)
+              from PIL import Image, ImageDraw, ImageFont
+              S = 960
+              sp = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+              d = ImageDraw.Draw(sp)
+              def font(sz):
+                  try:
+                      return ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", sz)
+                  except Exception:  # noqa: BLE001
+                      return ImageFont.load_default(size=sz)
+              size = 150
+              while size > 20 and d.textlength("Kelibsiz", font=font(size)) > 470:
+                  size -= 4
+              f = font(size)
+              lh = size * 1.15
+              y0 = S / 2 - lh
+              for i, line in enumerate(("Xush", "Kelibsiz")):
+                  w = d.textlength(line, font=f)
+                  d.text(((S - w) / 2, y0 + i * lh), line, font=f, fill=(220, 38, 38, 255))
+              sp.save(f"{RES_ROOT}/drawable-nodpi/redgram_splash.png")
+              hit = 0
+              for p in glob.glob("**/src/main/res/values*/styles.xml", recursive=True):
+                  t = read(p)
+                  m = re.search(r'(<style\s+name="Theme\.TMessages\.Start"[^>]*>)', t)
+                  if m and "windowSplashScreenAnimatedIcon" not in t:
+                      add = ('\n        <item name="android:windowSplashScreenAnimatedIcon">@drawable/redgram_splash</item>'
+                             '\n        <item name="android:windowSplashScreenBackground">#FFFFFF</item>')
+                      write(p, t[:m.end()] + add + t[m.end():])
+                      hit += 1
+              if hit == 0:
+                  raise RuntimeError("Theme.TMessages.Start topilmadi (recon/styles ga qarang)")
+              return f"{hit} ta styles.xml o'zgardi"
+
+
+          # ------------------------------------------------------------------ 4. qizil mavzu
+          HOOK = '''
+              // ---- REDgram: havorang tuslarni qizilga o'tkazish ----
+              public static int getColor(int key, boolean[] isDefault, boolean ignoreAnimation) {
+                  return org.telegram.messenger.RedConfig.tint(getColorRedgramOrig(key, isDefault, ignoreAnimation));
+              }
+
+          '''
+
+
+          @step("Qizil mavzu (Theme.getColor)")
+          def theme():
+              p = f"{JAVA_ROOT}/org/telegram/ui/ActionBar/Theme.java"
+              t = read(p)
+              sig = "public static int getColor(int key, boolean[] isDefault, boolean ignoreAnimation) {"
+              if t.count(sig) != 1:
+                  raise RuntimeError(f"getColor imzosi {t.count(sig)} marta uchradi, 1 bo'lishi kerak")
+              t = t.replace(sig, HOOK + "    private static int getColorRedgramOrig(int key, boolean[] isDefault, boolean ignoreAnimation) {")
+              write(p, t)
+              return "getColor o'raldi"
+
+
+
+          # ------------------------------------------------------------------ 5. REDgram funksiyalari
+          RED_CONFIG_JAVA = r"""package org.telegram.messenger;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+
+          import org.json.JSONObject;
+          import org.telegram.tgnet.TLRPC;
+
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import java.security.SecureRandom;
+          import java.util.LinkedHashMap;
+          import java.util.Map;
+
+          /**
+           * REDgram sozlamalari, hisoblagich va yordamchi mantiq.
+           * Hamma metodlar xavfsiz: xato bo'lsa ilova ishida to'xtab qolmaydi.
+           */
+          public class RedConfig {
+
+              // build paytida GitHub Variable REDGRAM_SERVER dan to'ldiriladi. Bo'sh bo'lsa hisoblagich o'chiq.
+              public static final String SERVER = "__REDGRAM_SERVER__";
+              private static final String MARK = "\n\n\u21A9 Avval: ";
+
+              private static volatile boolean loaded;
+              private static volatile boolean fBlockApk = true;
+              private static volatile boolean fKeepDeleted = true;
+              private static volatile boolean fKeepEdited = true;
+              private static volatile boolean fGhost = false;
+
+              private static volatile long lastPing;
+              private static volatile int statUsers = -1;
+              private static volatile int statOnline = -1;
+              private static volatile String statLatest = "";
+              private static volatile String statUrl = "";
+              private static volatile String statAnnounce = "";
+
+              private static final Map<String, String> seen = new LinkedHashMap<String, String>(256, 0.75f, true) {
+                  @Override
+                  protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                      return size() > 600;
+                  }
+              };
+
+              private static SharedPreferences prefs() {
+                  return ApplicationLoader.applicationContext.getSharedPreferences("redgram_prefs", Context.MODE_PRIVATE);
+              }
+
+              private static void load() {
+                  if (loaded) {
+                      return;
+                  }
+                  synchronized (RedConfig.class) {
+                      if (loaded) {
+                          return;
+                      }
+                      try {
+                          SharedPreferences p = prefs();
+                          fBlockApk = p.getBoolean("block_apk", true);
+                          fKeepDeleted = p.getBoolean("keep_deleted", true);
+                          fKeepEdited = p.getBoolean("keep_edited", true);
+                          fGhost = p.getBoolean("ghost", false);
+                          loaded = true;
+                      } catch (Throwable ignore) {
+                      }
+                  }
+              }
+
+              public static boolean blockApk() {
+                  load();
+                  return fBlockApk;
+              }
+
+              public static boolean keepDeleted() {
+                  load();
+                  return fKeepDeleted;
+              }
+
+              public static boolean keepEdited() {
+                  load();
+                  return fKeepEdited;
+              }
+
+              public static boolean ghost() {
+                  load();
+                  return fGhost;
+              }
+
+              public static void set(String key, boolean value) {
+                  load();
+                  if ("block_apk".equals(key)) {
+                      fBlockApk = value;
+                  } else if ("keep_deleted".equals(key)) {
+                      fKeepDeleted = value;
+                  } else if ("keep_edited".equals(key)) {
+                      fKeepEdited = value;
+                  } else if ("ghost".equals(key)) {
+                      fGhost = value;
+                  }
+                  try {
+                      prefs().edit().putBoolean(key, value).apply();
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              // ------------------------------------------------------------ APK
+              public static boolean isApk(TLRPC.Document d, String name) {
+                  try {
+                      if (d == null) {
+                          return false;
+                      }
+                      String mime = d.mime_type;
+                      if (mime != null && mime.toLowerCase().contains("android.package-archive")) {
+                          return true;
+                      }
+                      if (name != null) {
+                          String n = name.toLowerCase();
+                          return n.endsWith(".apk") || n.endsWith(".xapk") || n.endsWith(".apks");
+                      }
+                  } catch (Throwable ignore) {
+                  }
+                  return false;
+              }
+
+              // ------------------------------------------------------------ tahrirlangan xabarlar
+              public static void remember(MessageObject m) {
+                  try {
+                      if (m == null || m.messageOwner == null || !keepEdited()) {
+                          return;
+                      }
+                      TLRPC.Message o = m.messageOwner;
+                      String text = o.message;
+                      if (text == null || text.isEmpty()) {
+                          return;
+                      }
+                      int i = text.indexOf(MARK);
+                      if (i > 0) {
+                          text = text.substring(0, i);
+                      }
+                      synchronized (seen) {
+                          seen.put(o.dialog_id + ":" + o.id, text);
+                      }
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              public static void onEdited(TLRPC.Message m) {
+                  try {
+                      if (m == null || m.message == null || !keepEdited()) {
+                          return;
+                      }
+                      String key = m.dialog_id + ":" + m.id;
+                      String fresh = m.message;
+                      String old;
+                      synchronized (seen) {
+                          old = seen.get(key);
+                          seen.put(key, fresh);
+                      }
+                      if (old == null || old.isEmpty() || old.equals(fresh)) {
+                          return;
+                      }
+                      m.message = fresh + MARK + old;
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              // ------------------------------------------------------------ hisoblagich
+              public static boolean serverConfigured() {
+                  return SERVER != null && SERVER.length() > 8;
+              }
+
+              public static int users() {
+                  return statUsers;
+              }
+
+              public static int online() {
+                  return statOnline;
+              }
+
+              public static String latest() {
+                  return statLatest;
+              }
+
+              public static String updateUrl() {
+                  return statUrl;
+              }
+
+              public static String announce() {
+                  return statAnnounce;
+              }
+
+              private static String installId() {
+                  SharedPreferences p = prefs();
+                  String id = p.getString("install_id", null);
+                  if (id == null || id.length() < 16) {
+                      byte[] b = new byte[16];
+                      new SecureRandom().nextBytes(b);
+                      StringBuilder sb = new StringBuilder();
+                      for (byte x : b) {
+                          sb.append(String.format("%02x", x & 0xff));
+                      }
+                      id = sb.toString();
+                      p.edit().putString("install_id", id).apply();
+                  }
+                  return id;
+              }
+
+              public static void pingIfNeeded() {
+                  try {
+                      if (!serverConfigured()) {
+                          return;
+                      }
+                      long now = System.currentTimeMillis();
+                      if (now - lastPing < 120000L) {
+                          return;
+                      }
+                      lastPing = now;
+                      new Thread(new Runnable() {
+                          @Override
+                          public void run() {
+                              request(true);
+                          }
+                      }, "red-ping").start();
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              public static void fetchStats(final Runnable done) {
+                  if (!serverConfigured()) {
+                      return;
+                  }
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          request(false);
+                          if (done != null) {
+                              AndroidUtilities.runOnUIThread(done);
+                          }
+                      }
+                  }, "red-stats").start();
+              }
+
+              private static void request(boolean ping) {
+                  HttpURLConnection c = null;
+                  try {
+                      String base = SERVER.endsWith("/") ? SERVER.substring(0, SERVER.length() - 1) : SERVER;
+                      URL u = new URL(base + (ping ? "/api/red/ping" : "/api/red/stats"));
+                      c = (HttpURLConnection) u.openConnection();
+                      c.setConnectTimeout(8000);
+                      c.setReadTimeout(8000);
+                      if (ping) {
+                          c.setRequestMethod("POST");
+                          c.setDoOutput(true);
+                          c.setRequestProperty("Content-Type", "application/json");
+                          byte[] body = ("{\"id\":\"" + installId() + "\"}").getBytes(StandardCharsets.UTF_8);
+                          OutputStream os = c.getOutputStream();
+                          os.write(body);
+                          os.close();
+                      }
+                      if (c.getResponseCode() != 200) {
+                          return;
+                      }
+                      BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
+                      StringBuilder sb = new StringBuilder();
+                      String line;
+                      while ((line = r.readLine()) != null) {
+                          sb.append(line);
+                      }
+                      r.close();
+                      JSONObject j = new JSONObject(sb.toString());
+                      statUsers = j.optInt("users", -1);
+                      statOnline = j.optInt("online", -1);
+                      statLatest = j.optString("latest", "");
+                      statUrl = j.optString("url", "");
+                      statAnnounce = j.optString("announce", "");
+                  } catch (Throwable ignore) {
+                  } finally {
+                      if (c != null) {
+                          c.disconnect();
+                      }
+                  }
+              }
+
+              // ------------------------------------------------------------ mavzu (havorang -> qizil)
+              private static final java.util.concurrent.ConcurrentHashMap<Integer, Integer> tintCache =
+                      new java.util.concurrent.ConcurrentHashMap<>();
+
+              public static int tint(int c) {
+                  try {
+                      Integer cached = tintCache.get(c);
+                      if (cached != null) {
+                          return cached;
+                      }
+                      int r = (c >> 16) & 0xff, g = (c >> 8) & 0xff, b = c & 0xff;
+                      int max = Math.max(r, Math.max(g, b)), min = Math.min(r, Math.min(g, b));
+                      int out = c;
+                      if (max - min >= 40) {
+                          float[] hsv = new float[3];
+                          android.graphics.Color.colorToHSV(c, hsv);
+                          if (hsv[0] >= 170f && hsv[0] <= 265f && hsv[1] >= 0.25f) {
+                              hsv[0] = 356f;
+                              out = android.graphics.Color.HSVToColor((c >>> 24) & 0xff, hsv);
+                          }
+                      }
+                      if (tintCache.size() < 4096) {
+                          tintCache.put(c, out);
+                      }
+                      return out;
+                  } catch (Throwable e) {
+                      return c;
+                  }
+              }
+
+              // ------------------------------------------------------------ xatolik jurnali (sinov bosqichi uchun)
+              public static void installCrashLog(final Context app) {
+                  try {
+                      final java.io.File f = new java.io.File(app.getFilesDir(), "redgram_crash.txt");
+                      try {
+                          if (f.exists()) {
+                              StringBuilder sb = new StringBuilder();
+                              java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f));
+                              String line;
+                              while ((line = r.readLine()) != null && sb.length() < 6000) {
+                                  sb.append(line).append('\n');
+                              }
+                              r.close();
+                              android.content.ClipboardManager cm =
+                                      (android.content.ClipboardManager) app.getSystemService(Context.CLIPBOARD_SERVICE);
+                              cm.setPrimaryClip(android.content.ClipData.newPlainText("REDgram xatolik", sb.toString()));
+                              f.delete();
+                              android.widget.Toast.makeText(app, "REDgram: oldingi xatolik matni nusxalandi",
+                                      android.widget.Toast.LENGTH_LONG).show();
+                          }
+                      } catch (Throwable ignore) {
+                      }
+                      final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+                      Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                          @Override
+                          public void uncaughtException(Thread t, Throwable e) {
+                              try {
+                                  String s = android.util.Log.getStackTraceString(e);
+                                  if (s.length() > 6000) {
+                                      s = s.substring(0, 6000);
+                                  }
+                                  java.io.FileWriter w = new java.io.FileWriter(f);
+                                  w.write(s);
+                                  w.close();
+                              } catch (Throwable ignore) {
+                              }
+                              if (prev != null) {
+                                  prev.uncaughtException(t, e);
+                              }
+                          }
+                      });
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              // ------------------------------------------------------------ "REDgram" yozuvi (logotip rasmi o'rniga)
+              public static android.graphics.Bitmap wordmark(int wPx, int hPx) {
+                  android.graphics.Bitmap bm = android.graphics.Bitmap.createBitmap(
+                          Math.max(1, wPx), Math.max(1, hPx), android.graphics.Bitmap.Config.ARGB_8888);
+                  try {
+                      android.graphics.Canvas c = new android.graphics.Canvas(bm);
+                      android.graphics.Paint p = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                      p.setColor(0xFFFFFFFF);
+                      p.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                      p.setTextSize(hPx * 0.95f);
+                      while (p.measureText("REDgram") > wPx && p.getTextSize() > 8f) {
+                          p.setTextSize(p.getTextSize() - 1f);
+                      }
+                      android.graphics.Paint.FontMetrics fm = p.getFontMetrics();
+                      float y = (hPx - (fm.descent - fm.ascent)) / 2f - fm.ascent;
+                      float x = Math.max(0f, (wPx - p.measureText("REDgram")) / 2f);
+                      c.drawText("REDgram", x, y, p);
+                  } catch (Throwable ignore) {
+                  }
+                  return bm;
+              }
+
+              // ------------------------------------------------------------ server bilan umumiy aloqa (AI oynasi uchun)
+              public static String id() {
+                  try {
+                      return installId();
+                  } catch (Throwable e) {
+                      return "";
+                  }
+              }
+
+              public static String post(String path, String json) {
+                  HttpURLConnection c = null;
+                  try {
+                      if (!serverConfigured()) {
+                          return null;
+                      }
+                      String base = SERVER.endsWith("/") ? SERVER.substring(0, SERVER.length() - 1) : SERVER;
+                      c = (HttpURLConnection) new URL(base + path).openConnection();
+                      c.setConnectTimeout(10000);
+                      c.setReadTimeout(40000);
+                      c.setRequestMethod("POST");
+                      c.setDoOutput(true);
+                      c.setRequestProperty("Content-Type", "application/json");
+                      OutputStream os = c.getOutputStream();
+                      os.write(json.getBytes(StandardCharsets.UTF_8));
+                      os.close();
+                      int code = c.getResponseCode();
+                      java.io.InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                      if (is == null) {
+                          return null;
+                      }
+                      BufferedReader r = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
+                      StringBuilder sb = new StringBuilder();
+                      String line;
+                      while ((line = r.readLine()) != null) {
+                          sb.append(line);
+                      }
+                      r.close();
+                      return sb.toString();
+                  } catch (Throwable e) {
+                      return null;
+                  } finally {
+                      if (c != null) {
+                          c.disconnect();
+                      }
+                  }
+              }
+          }
+          """
+
+          RED_AI_JAVA = r"""package org.telegram.messenger;
+
+          import android.app.Dialog;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.ColorDrawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import org.telegram.ui.ActionBar.Theme;
+
+          import java.util.ArrayList;
+
+          /**
+           * "AI REDgram": ilova ichidagi suhbat oynasi. Telegram chatlari bilan aloqasi yo'q.
+           * Xabarlar bizning serverimizga, u yerdan AI xizmatiga yuboriladi. Tarix faqat shu telefonda saqlanadi.
+           */
+          public class RedAiDialog {
+
+              private static final int RED = 0xFFDC2626;
+              private static final String GREETING =
+                      "Salom! Men REDgram sun'iy intellektiman. Sizga qanday yordam bera olaman? "
+                              + "Xabar yozishda, tarjima qilishda yoki shunchaki suhbatlashishga tayyorman.";
+
+              private final Context context;
+              private final Dialog dialog;
+              private final LinearLayout list;
+              private final ScrollView scroll;
+              private final EditText input;
+              private final ArrayList<String[]> history = new ArrayList<>();
+              private final int fg;
+              private final int gray;
+              private final int bg;
+              private final int card;
+              private boolean busy;
+
+              public static void show(Context context) {
+                  try {
+                      new RedAiDialog(context);
+                  } catch (Throwable e) {
+                      FileLog.e(e);
+                  }
+              }
+
+              private static int dp(int v) {
+                  return AndroidUtilities.dp(v);
+              }
+
+              private TextView text(String s, int sp, int color, boolean bold) {
+                  TextView t = new TextView(context);
+                  t.setText(s);
+                  t.setTextColor(color);
+                  t.setTextSize(sp);
+                  if (bold) {
+                      t.setTypeface(Typeface.DEFAULT_BOLD);
+                  }
+                  return t;
+              }
+
+              private SharedPreferences prefs() {
+                  return context.getSharedPreferences("redgram_ai", Context.MODE_PRIVATE);
+              }
+
+              private void loadHistory() {
+                  try {
+                      JSONArray a = new JSONArray(prefs().getString("hist", "[]"));
+                      for (int i = 0; i < a.length(); i++) {
+                          JSONArray p = a.getJSONArray(i);
+                          history.add(new String[]{p.getString(0), p.getString(1)});
+                      }
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              private void saveHistory() {
+                  try {
+                      while (history.size() > 30) {
+                          history.remove(0);
+                      }
+                      JSONArray a = new JSONArray();
+                      for (String[] h : history) {
+                          JSONArray p = new JSONArray();
+                          p.put(h[0]);
+                          p.put(h[1]);
+                          a.put(p);
+                      }
+                      prefs().edit().putString("hist", a.toString()).apply();
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              private TextView addBubble(String s, boolean own) {
+                  TextView t = text(s, 16, own ? 0xFFFFFFFF : fg, false);
+                  t.setTextIsSelectable(true);
+                  t.setPadding(dp(14), dp(10), dp(14), dp(10));
+                  t.setMaxWidth((int) (context.getResources().getDisplayMetrics().widthPixels * 0.8f));
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(own ? RED : card);
+                  g.setCornerRadius(dp(18));
+                  t.setBackground(g);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.gravity = own ? Gravity.END : Gravity.START;
+                  lp.topMargin = dp(6);
+                  lp.bottomMargin = dp(6);
+                  list.addView(t, lp);
+                  scrollDown();
+                  return t;
+              }
+
+              private void scrollDown() {
+                  scroll.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          scroll.fullScroll(View.FOCUS_DOWN);
+                      }
+                  });
+              }
+
+              private void send() {
+                  final String msg = input.getText().toString().trim();
+                  if (msg.length() == 0 || busy) {
+                      return;
+                  }
+                  input.setText("");
+                  addBubble(msg, true);
+                  history.add(new String[]{"user", msg});
+                  saveHistory();
+                  if (!RedConfig.serverConfigured()) {
+                      addBubble("AI hozircha ulanmagan: server manzili kiritilmagan.", false);
+                      return;
+                  }
+                  busy = true;
+                  final TextView typing = addBubble("...", false);
+                  final ArrayList<String[]> snapshot = new ArrayList<>(history);
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          String reply;
+                          try {
+                              JSONObject body = new JSONObject();
+                              body.put("id", RedConfig.id());
+                              JSONArray msgs = new JSONArray();
+                              for (int i = Math.max(0, snapshot.size() - 12); i < snapshot.size(); i++) {
+                                  JSONObject m = new JSONObject();
+                                  m.put("role", snapshot.get(i)[0]);
+                                  String part = snapshot.get(i)[1];
+                                  m.put("content", part.length() > 1500 ? part.substring(0, 1500) : part);
+                                  msgs.put(m);
+                              }
+                              body.put("messages", msgs);
+                              String resp = RedConfig.post("/api/red/ai", body.toString());
+                              if (resp == null) {
+                                  reply = "Server bilan aloqa yo'q. Keyinroq urinib ko'ring.";
+                              } else {
+                                  JSONObject j = new JSONObject(resp);
+                                  reply = j.optString("reply", "");
+                                  if (reply.length() == 0) {
+                                      reply = j.optString("error", "Javob olinmadi.");
+                                  }
+                              }
+                          } catch (Throwable e) {
+                              reply = "Xatolik yuz berdi. Keyinroq urinib ko'ring.";
+                          }
+                          final String r2 = reply;
+                          AndroidUtilities.runOnUIThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  typing.setText(r2);
+                                  history.add(new String[]{"assistant", r2});
+                                  saveHistory();
+                                  busy = false;
+                                  scrollDown();
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              private RedAiDialog(Context ctx) {
+                  this.context = ctx;
+                  bg = Theme.getColor(Theme.key_windowBackgroundWhite);
+                  fg = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText);
+                  gray = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText2);
+                  card = Theme.getColor(Theme.key_windowBackgroundGray);
+
+                  dialog = new Dialog(ctx, android.R.style.Theme_DeviceDefault_NoActionBar);
+
+                  LinearLayout root = new LinearLayout(ctx);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(bg);
+                  root.setFitsSystemWindows(true);
+
+                  LinearLayout header = new LinearLayout(ctx);
+                  header.setOrientation(LinearLayout.HORIZONTAL);
+                  header.setGravity(Gravity.CENTER_VERTICAL);
+                  header.setPadding(dp(16), dp(12), dp(16), dp(12));
+                  LinearLayout titleBox = new LinearLayout(ctx);
+                  titleBox.setOrientation(LinearLayout.VERTICAL);
+                  titleBox.addView(text("\u2039  AI REDgram", 20, fg, true));
+                  titleBox.addView(text("Sun'iy intellekt", 12, gray, false));
+                  titleBox.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          dialog.dismiss();
+                      }
+                  });
+                  header.addView(titleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  TextView clear = text("Tozalash", 14, gray, false);
+                  clear.setPadding(dp(8), dp(8), dp(8), dp(8));
+                  header.addView(clear, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  scroll = new ScrollView(ctx);
+                  list = new LinearLayout(ctx);
+                  list.setOrientation(LinearLayout.VERTICAL);
+                  list.setPadding(dp(12), dp(4), dp(12), dp(8));
+                  scroll.addView(list, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  LinearLayout bar = new LinearLayout(ctx);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  bar.setGravity(Gravity.CENTER_VERTICAL);
+                  bar.setPadding(dp(12), dp(8), dp(12), dp(8));
+                  input = new EditText(ctx);
+                  input.setHint("Xabar");
+                  input.setTextColor(fg);
+                  input.setHintTextColor(gray);
+                  input.setTextSize(16);
+                  input.setMaxLines(4);
+                  input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+                  GradientDrawable ig = new GradientDrawable();
+                  ig.setColor(card);
+                  ig.setCornerRadius(dp(22));
+                  input.setBackground(ig);
+                  input.setPadding(dp(16), dp(10), dp(16), dp(10));
+                  bar.addView(input, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  TextView sendBtn = text("Yuborish", 15, RED, true);
+                  sendBtn.setPadding(dp(14), dp(10), dp(6), dp(10));
+                  sendBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          send();
+                      }
+                  });
+                  bar.addView(sendBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  TextView note = text("Xabarlaringiz AI xizmatiga yuboriladi. Maxfiy ma'lumot (parol, karta) yozmang.", 11, gray, false);
+                  note.setPadding(dp(16), 0, dp(16), dp(10));
+                  note.setGravity(Gravity.CENTER);
+                  root.addView(note, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  clear.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          history.clear();
+                          saveHistory();
+                          list.removeAllViews();
+                          addBubble(GREETING, false);
+                      }
+                  });
+
+                  loadHistory();
+                  addBubble(GREETING, false);
+                  for (String[] h : history) {
+                      addBubble(h[1], "user".equals(h[0]));
+                  }
+
+                  dialog.setContentView(root);
+                  if (dialog.getWindow() != null) {
+                      dialog.getWindow().setBackgroundDrawable(new ColorDrawable(bg));
+                      dialog.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                      dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+                  }
+                  dialog.show();
+              }
+          }
+          """
+
+          RED_DIALOG_JAVA = r"""package org.telegram.messenger;
+
+          import android.app.Dialog;
+          import android.content.Context;
+          import android.content.res.ColorStateList;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.ColorDrawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.CompoundButton;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+
+          import org.telegram.messenger.browser.Browser;
+          import org.telegram.ui.ActionBar.Theme;
+
+          /**
+           * "REDgram sozlamalari" oynasi. Oddiy Android ko'rinishlaridan yasalgan, shuning uchun
+           * Telegramning ichki fragment tizimiga bog'liq emas.
+           */
+          public class RedSettingsDialog {
+
+              private static final int RED = 0xFFDC2626;
+
+              private final Context context;
+              private final Dialog dialog;
+              private TextView usersView;
+              private TextView onlineView;
+
+              public static void show(Context context) {
+                  try {
+                      new RedSettingsDialog(context);
+                  } catch (Throwable e) {
+                      FileLog.e(e);
+                  }
+              }
+
+              private static int dp(int v) {
+                  return AndroidUtilities.dp(v);
+              }
+
+              private TextView text(String s, int sp, int color, boolean bold) {
+                  TextView t = new TextView(context);
+                  t.setText(s);
+                  t.setTextColor(color);
+                  t.setTextSize(sp);
+                  if (bold) {
+                      t.setTypeface(Typeface.DEFAULT_BOLD);
+                  }
+                  return t;
+              }
+
+              private void header(LinearLayout parent, String s) {
+                  TextView t = text(s, 13, RED, true);
+                  t.setPadding(0, dp(18), 0, dp(4));
+                  parent.addView(t, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+              }
+
+              private TextView valueRow(LinearLayout parent, String label, String value, int fg) {
+                  LinearLayout row = new LinearLayout(context);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.setPadding(0, dp(8), 0, dp(8));
+                  TextView l = text(label, 16, fg, false);
+                  row.addView(l, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  TextView v = text(value, 16, RED, true);
+                  row.addView(v, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  parent.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  return v;
+              }
+
+              private void switchRow(LinearLayout parent, String title, String sub, boolean checked, final String key, int fg, int gray) {
+                  LinearLayout row = new LinearLayout(context);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+                  row.setPadding(0, dp(8), 0, dp(8));
+                  LinearLayout col = new LinearLayout(context);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  col.addView(text(title, 16, fg, false));
+                  col.addView(text(sub, 12, gray, false));
+                  row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  final Switch sw = new Switch(context);
+                  sw.setChecked(checked);
+                  if (Build.VERSION.SDK_INT >= 23) {
+                      int[][] states = new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}};
+                      sw.setThumbTintList(new ColorStateList(states, new int[]{RED, 0xFFB0B0B0}));
+                      sw.setTrackTintList(new ColorStateList(states, new int[]{0x66DC2626, 0x55888888}));
+                  }
+                  sw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                      @Override
+                      public void onCheckedChanged(CompoundButton b, boolean on) {
+                          RedConfig.set(key, on);
+                      }
+                  });
+                  row.addView(sw, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  row.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          sw.toggle();
+                      }
+                  });
+                  parent.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+              }
+
+              private static String num(int n, boolean configured) {
+                  if (n >= 0) {
+                      return String.valueOf(n);
+                  }
+                  return configured ? "..." : "-";
+              }
+
+              private RedSettingsDialog(Context ctx) {
+                  this.context = ctx;
+                  final int bg = Theme.getColor(Theme.key_windowBackgroundWhite);
+                  final int fg = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText);
+                  final int gray = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText2);
+                  final int card = Theme.getColor(Theme.key_windowBackgroundGray);
+
+                  dialog = new Dialog(ctx, android.R.style.Theme_DeviceDefault_NoActionBar);
+
+                  LinearLayout root = new LinearLayout(ctx);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(bg);
+                  root.setFitsSystemWindows(true);
+
+                  TextView title = text("\u2039  REDgram sozlamalari", 20, fg, true);
+                  title.setPadding(dp(16), dp(14), dp(16), dp(14));
+                  title.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          dialog.dismiss();
+                      }
+                  });
+                  root.addView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  ScrollView scroll = new ScrollView(ctx);
+                  LinearLayout body = new LinearLayout(ctx);
+                  body.setOrientation(LinearLayout.VERTICAL);
+                  body.setPadding(dp(16), 0, dp(16), dp(24));
+                  scroll.addView(body, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  final boolean configured = RedConfig.serverConfigured();
+
+                  String note = RedConfig.announce();
+                  if (note != null && note.length() > 0) {
+                      TextView n = text(note, 14, fg, false);
+                      n.setPadding(dp(14), dp(12), dp(14), dp(12));
+                      GradientDrawable nd = new GradientDrawable();
+                      nd.setColor(card);
+                      nd.setCornerRadius(dp(14));
+                      n.setBackground(nd);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                      lp.topMargin = dp(8);
+                      body.addView(n, lp);
+                  }
+
+                  header(body, "Foydalanuvchilar");
+                  usersView = valueRow(body, "Yuklaganlar", num(RedConfig.users(), configured), fg);
+                  onlineView = valueRow(body, "Hozir online", num(RedConfig.online(), configured), fg);
+                  if (!configured) {
+                      body.addView(text("Hisoblagich serveri ulanmagan", 12, gray, false));
+                  }
+
+                  header(body, "Himoya");
+                  switchRow(body, "APK fayllarni bloklash", "APK fayl o'rniga 'APK BLOKLANDI' chiqadi", RedConfig.blockApk(), "block_apk", fg, gray);
+
+                  header(body, "Xabarlar");
+                  switchRow(body, "O'chirilgan xabarlarni tiklash", "Narigi tomon o'chirsa ham sizda qoladi", RedConfig.keepDeleted(), "keep_deleted", fg, gray);
+                  switchRow(body, "Tahrirlangan xabarlarni saqlash", "Eski matn xabar ostida ko'rinadi", RedConfig.keepEdited(), "keep_edited", fg, gray);
+
+                  header(body, "Maxfiylik");
+                  switchRow(body, "Sharpa rejimi", "Boshqalarga offline bo'lib ko'rinasiz", RedConfig.ghost(), "ghost", fg, gray);
+
+                  final String latest = RedConfig.latest();
+                  final String url = RedConfig.updateUrl();
+                  if (latest != null && latest.length() > 0) {
+                      header(body, "Ilova");
+                      TextView up = text("Oxirgi versiya: " + latest + (url != null && url.startsWith("https://") ? "  (yuklab olish)" : ""), 16, fg, false);
+                      up.setPadding(0, dp(8), 0, dp(8));
+                      if (url != null && url.startsWith("https://")) {
+                          up.setOnClickListener(new View.OnClickListener() {
+                              @Override
+                              public void onClick(View v) {
+                                  Browser.openUrl(context, url);
+                              }
+                          });
+                      }
+                      body.addView(up);
+                  }
+
+                  TextView btn = text("Hamkorlik uchun", 16, 0xFFFFFFFF, true);
+                  btn.setGravity(Gravity.CENTER);
+                  GradientDrawable gd = new GradientDrawable();
+                  gd.setColor(RED);
+                  gd.setCornerRadius(dp(26));
+                  btn.setBackground(gd);
+                  btn.setPadding(0, dp(15), 0, dp(15));
+                  btn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          dialog.dismiss();
+                          Browser.openUrl(context, "https://t.me/m27yt");
+                      }
+                  });
+                  LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  blp.topMargin = dp(28);
+                  body.addView(btn, blp);
+
+                  dialog.setContentView(root);
+                  if (dialog.getWindow() != null) {
+                      dialog.getWindow().setBackgroundDrawable(new ColorDrawable(bg));
+                      dialog.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+                  }
+                  dialog.show();
+
+                  RedConfig.fetchStats(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              usersView.setText(num(RedConfig.users(), configured));
+                              onlineView.setText(num(RedConfig.online(), configured));
+                          } catch (Throwable ignore) {
+                          }
+                      }
+                  });
+              }
+          }
+          """
+
+          RED_HATS_JAVA = r"""package org.telegram.messenger;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.RectF;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.ColorFilter;
+          import android.graphics.PixelFormat;
+
+          import java.util.concurrent.ConcurrentHashMap;
+
+          /**
+           * REDgram: Har qanday shaxsiy chat, guruh, kanal yoki bot avatariga
+           * lokal (faqat foydalanuvchi ekranida ko'rinadigan) shapka kiygizish tizimi.
+           */
+          public class RedHats {
+
+              public static final int HAT_NONE = 0;
+              public static final int HAT_SANTA = 1;       // Qorbobo
+              public static final int HAT_WINTER = 2;      // Qishki
+              public static final int HAT_BASEBALL = 3;    // Beysbolka
+              public static final int HAT_PILOT = 4;       // Uchuvchi
+              public static final int HAT_CAPTAIN = 5;     // Kapitan
+              public static final int HAT_CROWN = 6;       // Toj
+              public static final int HAT_GRADUATION = 7;  // Bitiruvchi
+              public static final int HAT_WIZARD = 8;      // Sehrgar
+              public static final int HAT_TOPHAT = 9;      // Silindr
+              public static final int HAT_COWBOY = 10;     // Kovboy
+
+              public static final String[] NAMES = new String[]{
+                      "Yo'q",
+                      "Qorbobo",
+                      "Qishki",
+                      "Beysbolka",
+                      "Uchuvchi",
+                      "Kapitan",
+                      "Toj",
+                      "Bitiruvchi",
+                      "Sehrgar",
+                      "Silindr",
+                      "Kovboy"
+              };
+
+              private static final ConcurrentHashMap<Long, Integer> cache = new ConcurrentHashMap<>();
+              private static final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private static final Path path = new Path();
+              private static final RectF rect = new RectF();
+
+              private static SharedPreferences prefs() {
+                  return ApplicationLoader.applicationContext.getSharedPreferences("redgram_hats", Context.MODE_PRIVATE);
+              }
+
+              public static int getHat(long dialogId) {
+                  if (dialogId == 0) {
+                      return HAT_NONE;
+                  }
+                  Integer cached = cache.get(dialogId);
+                  if (cached != null) {
+                      return cached;
+                  }
+                  int hat = HAT_NONE;
+                  try {
+                      hat = prefs().getInt("hat_" + dialogId, HAT_NONE);
+                  } catch (Throwable ignore) {
+                  }
+                  cache.put(dialogId, hat);
+                  return hat;
+              }
+
+              public static void setHat(long dialogId, int hatId) {
+                  if (dialogId == 0) {
+                      return;
+                  }
+                  if (hatId <= HAT_NONE || hatId >= NAMES.length) {
+                      cache.put(dialogId, HAT_NONE);
+                      try {
+                          prefs().edit().remove("hat_" + dialogId).apply();
+                      } catch (Throwable ignore) {
+                      }
+                  } else {
+                      cache.put(dialogId, hatId);
+                      try {
+                          prefs().edit().putInt("hat_" + dialogId, hatId).apply();
+                      } catch (Throwable ignore) {
+                      }
+                  }
+                  NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_AVATAR);
+              }
+
+              public static Drawable createIconDrawable(final int hatId) {
+                  return new Drawable() {
+                      @Override
+                      public void draw(Canvas canvas) {
+                          android.graphics.Rect b = getBounds();
+                          float cx = b.centerX();
+                          float cy = b.centerY() + b.height() * 0.25f;
+                          float r = Math.min(b.width(), b.height()) * 0.42f;
+                          drawHat(canvas, cx, cy, r, hatId == HAT_NONE ? HAT_BASEBALL : hatId);
+                      }
+
+                      @Override
+                      public void setAlpha(int alpha) {
+                      }
+
+                      @Override
+                      public void setColorFilter(ColorFilter colorFilter) {
+                      }
+
+                      @Override
+                      public int getOpacity() {
+                          return PixelFormat.TRANSLUCENT;
+                      }
+                  };
+              }
+
+              /**
+               * Avatar doirasi markazi (cx, cy) va radiusi (r) bo'yicha shapkani tepaga chizadi.
+               */
+              public static void drawForDialog(Canvas canvas, float cx, float cy, float r, long dialogId) {
+                  int hat = getHat(dialogId);
+                  if (hat <= HAT_NONE || r <= 0) {
+                      return;
+                  }
+                  drawHat(canvas, cx, cy, r, hat);
+              }
+
+              public static void drawHat(Canvas canvas, float cx, float cy, float r, int hatId) {
+                  if (hatId <= HAT_NONE || canvas == null || r <= 0) {
+                      return;
+                  }
+                  canvas.save();
+                  paint.reset();
+                  paint.setAntiAlias(true);
+                  paint.setStyle(Paint.Style.FILL);
+
+                  float topY = cy - r;
+
+                  switch (hatId) {
+                      case HAT_SANTA: {
+                          canvas.rotate(-10f, cx, topY);
+                          path.reset();
+                          path.moveTo(cx - r * 0.85f, topY + r * 0.15f);
+                          path.quadTo(cx - r * 0.35f, topY - r * 0.95f, cx + r * 0.78f, topY - r * 0.48f);
+                          path.quadTo(cx + r * 0.82f, topY - r * 0.15f, cx + r * 0.85f, topY + r * 0.15f);
+                          path.close();
+                          paint.setColor(0xFFDC2626);
+                          canvas.drawPath(path, paint);
+
+                          rect.set(cx - r * 0.92f, topY - r * 0.04f, cx + r * 0.92f, topY + r * 0.28f);
+                          paint.setColor(0xFFFFFFFF);
+                          canvas.drawRoundRect(rect, r * 0.16f, r * 0.16f, paint);
+
+                          canvas.drawCircle(cx + r * 0.88f, topY - r * 0.38f, r * 0.20f, paint);
+                          break;
+                      }
+                      case HAT_WINTER: {
+                          rect.set(cx - r * 0.78f, topY - r * 0.58f, cx + r * 0.78f, topY + r * 0.22f);
+                          paint.setColor(0xFFDC2626);
+                          canvas.drawArc(rect, 180f, 180f, true, paint);
+
+                          canvas.drawCircle(cx, topY - r * 0.68f, r * 0.18f, paint);
+
+                          rect.set(cx - r * 0.84f, topY - r * 0.06f, cx + r * 0.84f, topY + r * 0.25f);
+                          paint.setColor(0xFFFFFFFF);
+                          canvas.drawRoundRect(rect, r * 0.12f, r * 0.12f, paint);
+
+                          paint.setColor(0xFFDC2626);
+                          paint.setStrokeWidth(Math.max(1.5f, r * 0.06f));
+                          for (int i = -2; i <= 2; i++) {
+                              float lx = cx + i * r * 0.28f;
+                              canvas.drawLine(lx, topY - r * 0.04f, lx, topY + r * 0.23f, paint);
+                          }
+                          break;
+                      }
+                      case HAT_BASEBALL: {
+                          rect.set(cx - r * 0.76f, topY - r * 0.52f, cx + r * 0.76f, topY + r * 0.22f);
+                          paint.setColor(0xFF2563EB);
+                          canvas.drawArc(rect, 180f, 180f, true, paint);
+
+                          path.reset();
+                          path.moveTo(cx - r * 0.65f, topY + r * 0.08f);
+                          path.quadTo(cx + r * 0.35f, topY - r * 0.05f, cx + r * 1.05f, topY + r * 0.16f);
+                          path.quadTo(cx + r * 0.45f, topY + r * 0.32f, cx - r * 0.65f, topY + r * 0.16f);
+                          path.close();
+                          paint.setColor(0xFFEF4444);
+                          canvas.drawPath(path, paint);
+
+                          paint.setColor(0xFFFFFFFF);
+                          canvas.drawCircle(cx - r * 0.15f, topY - r * 0.22f, r * 0.10f, paint);
+                          break;
+                      }
+                      case HAT_PILOT: {
+                          path.reset();
+                          path.moveTo(cx - r * 0.92f, topY - r * 0.26f);
+                          path.quadTo(cx, topY - r * 0.55f, cx + r * 0.92f, topY - r * 0.26f);
+                          path.lineTo(cx + r * 0.72f, topY + r * 0.08f);
+                          path.lineTo(cx - r * 0.72f, topY + r * 0.08f);
+                          path.close();
+                          paint.setColor(0xFF1E3A8A);
+                          canvas.drawPath(path, paint);
+
+                          rect.set(cx - r * 0.74f, topY - r * 0.02f, cx + r * 0.74f, topY + r * 0.10f);
+                          paint.setColor(0xFFFBBF24);
+                          canvas.drawRect(rect, paint);
+
+                          rect.set(cx - r * 0.78f, topY + r * 0.06f, cx + r * 0.78f, topY + r * 0.24f);
+                          paint.setColor(0xFF111827);
+                          canvas.drawArc(rect, 0f, 180f, true, paint);
+
+                          paint.setColor(0xFFFBBF24);
+                          canvas.drawCircle(cx, topY - r * 0.18f, r * 0.13f, paint);
+                          break;
+                      }
+                      case HAT_CAPTAIN: {
+                          path.reset();
+                          path.moveTo(cx - r * 0.92f, topY - r * 0.28f);
+                          path.quadTo(cx, topY - r * 0.54f, cx + r * 0.92f, topY - r * 0.28f);
+                          path.lineTo(cx + r * 0.72f, topY + r * 0.06f);
+                          path.lineTo(cx - r * 0.72f, topY + r * 0.06f);
+                          path.close();
+                          paint.setColor(0xFFF8FAFC);
+                          canvas.drawPath(path, paint);
+
+                          rect.set(cx - r * 0.74f, topY - r * 0.04f, cx + r * 0.74f, topY + r * 0.09f);
+                          paint.setColor(0xFF1E293B);
+                          canvas.drawRect(rect, paint);
+
+                          rect.set(cx - r * 0.78f, topY + r * 0.06f, cx + r * 0.78f, topY + r * 0.24f);
+                          paint.setColor(0xFF0F172A);
+                          canvas.drawArc(rect, 0f, 180f, true, paint);
+
+                          paint.setColor(0xFFF59E0B);
+                          canvas.drawCircle(cx, topY - r * 0.18f, r * 0.12f, paint);
+                          break;
+                      }
+                      case HAT_CROWN: {
+                          canvas.rotate(-6f, cx, topY);
+                          path.reset();
+                          path.moveTo(cx - r * 0.75f, topY + r * 0.16f);
+                          path.lineTo(cx - r * 0.85f, topY - r * 0.42f);
+                          path.lineTo(cx - r * 0.38f, topY - r * 0.12f);
+                          path.lineTo(cx, topY - r * 0.56f);
+                          path.lineTo(cx + r * 0.38f, topY - r * 0.12f);
+                          path.lineTo(cx + r * 0.85f, topY - r * 0.42f);
+                          path.lineTo(cx + r * 0.75f, topY + r * 0.16f);
+                          path.close();
+                          paint.setColor(0xFFFBBF24);
+                          canvas.drawPath(path, paint);
+
+                          paint.setColor(0xFFEF4444);
+                          canvas.drawCircle(cx, topY - r * 0.04f, r * 0.09f, paint);
+                          paint.setColor(0xFF3B82F6);
+                          canvas.drawCircle(cx - r * 0.42f, topY + r * 0.02f, r * 0.07f, paint);
+                          canvas.drawCircle(cx + r * 0.42f, topY + r * 0.02f, r * 0.07f, paint);
+                          break;
+                      }
+                      case HAT_GRADUATION: {
+                          rect.set(cx - r * 0.52f, topY - r * 0.16f, cx + r * 0.52f, topY + r * 0.18f);
+                          paint.setColor(0xFF1F2937);
+                          canvas.drawRoundRect(rect, r * 0.08f, r * 0.08f, paint);
+
+                          path.reset();
+                          path.moveTo(cx, topY - r * 0.52f);
+                          path.lineTo(cx + r * 0.98f, topY - r * 0.22f);
+                          path.lineTo(cx, topY + r * 0.05f);
+                          path.lineTo(cx - r * 0.98f, topY - r * 0.22f);
+                          path.close();
+                          paint.setColor(0xFF111827);
+                          canvas.drawPath(path, paint);
+
+                          paint.setColor(0xFFFBBF24);
+                          paint.setStrokeWidth(Math.max(2f, r * 0.07f));
+                          canvas.drawLine(cx, topY - r * 0.22f, cx + r * 0.78f, topY - r * 0.02f, paint);
+                          canvas.drawLine(cx + r * 0.78f, topY - r * 0.02f, cx + r * 0.78f, topY + r * 0.34f, paint);
+                          break;
+                      }
+                      case HAT_WIZARD: {
+                          path.reset();
+                          path.moveTo(cx - r * 0.72f, topY + r * 0.08f);
+                          path.quadTo(cx - r * 0.15f, topY - r * 0.65f, cx + r * 0.25f, topY - r * 0.98f);
+                          path.quadTo(cx + r * 0.32f, topY - r * 0.45f, cx + r * 0.72f, topY + r * 0.08f);
+                          path.close();
+                          paint.setColor(0xFF7C3AED);
+                          canvas.drawPath(path, paint);
+
+                          rect.set(cx - r * 1.02f, topY - r * 0.02f, cx + r * 1.02f, topY + r * 0.22f);
+                          paint.setColor(0xFF6D28D9);
+                          canvas.drawOval(rect, paint);
+
+                          paint.setColor(0xFFFBBF24);
+                          canvas.drawCircle(cx - r * 0.08f, topY - r * 0.35f, r * 0.10f, paint);
+                          canvas.drawCircle(cx + r * 0.22f, topY - r * 0.16f, r * 0.07f, paint);
+                          break;
+                      }
+                      case HAT_TOPHAT: {
+                          rect.set(cx - r * 0.58f, topY - r * 0.72f, cx + r * 0.58f, topY + r * 0.12f);
+                          paint.setColor(0xFF18181B);
+                          canvas.drawRoundRect(rect, r * 0.08f, r * 0.08f, paint);
+
+                          rect.set(cx - r * 0.58f, topY - r * 0.12f, cx + r * 0.58f, topY + r * 0.02f);
+                          paint.setColor(0xFFDC2626);
+                          canvas.drawRect(rect, paint);
+
+                          rect.set(cx - r * 0.95f, topY + r * 0.02f, cx + r * 0.95f, topY + r * 0.22f);
+                          paint.setColor(0xFF09090B);
+                          canvas.drawRoundRect(rect, r * 0.10f, r * 0.10f, paint);
+                          break;
+                      }
+                      case HAT_COWBOY: {
+                          path.reset();
+                          path.moveTo(cx - r * 0.65f, topY + r * 0.05f);
+                          path.quadTo(cx - r * 0.45f, topY - r * 0.55f, cx - r * 0.18f, topY - r * 0.45f);
+                          path.quadTo(cx, topY - r * 0.38f, cx + r * 0.18f, topY - r * 0.45f);
+                          path.quadTo(cx + r * 0.45f, topY - r * 0.55f, cx + r * 0.65f, topY + r * 0.05f);
+                          path.close();
+                          paint.setColor(0xFF92400E);
+                          canvas.drawPath(path, paint);
+
+                          rect.set(cx - r * 0.62f, topY - r * 0.08f, cx + r * 0.62f, topY + r * 0.04f);
+                          paint.setColor(0xFF451A03);
+                          canvas.drawRect(rect, paint);
+
+                          path.reset();
+                          path.moveTo(cx - r * 1.05f, topY - r * 0.04f);
+                          path.quadTo(cx, topY + r * 0.28f, cx + r * 1.05f, topY - r * 0.04f);
+                          path.quadTo(cx, topY + r * 0.38f, cx - r * 1.05f, topY - r * 0.04f);
+                          path.close();
+                          paint.setColor(0xFFB45309);
+                          canvas.drawPath(path, paint);
+                          break;
+                      }
+                  }
+
+                  canvas.restore();
+              }
+          }
+          """
+
+          RED_HAT_PICKER_JAVA = r"""package org.telegram.messenger;
+
+          import android.app.Dialog;
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.ColorDrawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.Window;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          import org.telegram.ui.ActionBar.Theme;
+
+          /**
+           * "Shapka tanlash" bottom-sheet menyusi.
+           */
+          public class RedHatPickerDialog {
+
+              private static final int RED = 0xFFDC2626;
+              private int selectedHat;
+
+              public static void show(Context context, long dialogId, Runnable onDone) {
+                  try {
+                      if (context != null && dialogId != 0) {
+                          new RedHatPickerDialog(context, dialogId, onDone);
+                      }
+                  } catch (Throwable e) {
+                      FileLog.e(e);
+                  }
+              }
+
+              private static int dp(int v) {
+                  return AndroidUtilities.dp(v);
+              }
+
+              private RedHatPickerDialog(Context ctx, final long dialogId, final Runnable onDone) {
+                  selectedHat = RedHats.getHat(dialogId);
+
+                  final int bg = Theme.getColor(Theme.key_windowBackgroundWhite);
+                  final int fg = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText);
+                  final int gray = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText2);
+
+                  final Dialog dialog = new Dialog(ctx);
+                  dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+                  LinearLayout root = new LinearLayout(ctx);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(dp(16), dp(10), dp(16), dp(20));
+                  GradientDrawable sheetBg = new GradientDrawable();
+                  sheetBg.setColor(bg);
+                  sheetBg.setCornerRadii(new float[]{dp(20), dp(20), dp(20), dp(20), 0, 0, 0, 0});
+                  root.setBackground(sheetBg);
+
+                  View handle = new View(ctx);
+                  GradientDrawable hd = new GradientDrawable();
+                  hd.setColor(0x55888888);
+                  hd.setCornerRadius(dp(2));
+                  handle.setBackground(hd);
+                  LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(dp(36), dp(4));
+                  hlp.gravity = Gravity.CENTER_HORIZONTAL;
+                  hlp.bottomMargin = dp(12);
+                  root.addView(handle, hlp);
+
+                  TextView title = new TextView(ctx);
+                  title.setText("Shapka tanlash");
+                  title.setTextColor(fg);
+                  title.setTextSize(18);
+                  title.setTypeface(Typeface.DEFAULT_BOLD);
+                  title.setGravity(Gravity.CENTER);
+                  root.addView(title);
+
+                  TextView sub = new TextView(ctx);
+                  sub.setText("Faqat sizning ekraningizda ko'rinadi");
+                  sub.setTextColor(gray);
+                  sub.setTextSize(12);
+                  sub.setGravity(Gravity.CENTER);
+                  sub.setPadding(0, dp(2), 0, dp(14));
+                  root.addView(sub);
+
+                  final HatPreviewView[] previews = new HatPreviewView[11];
+
+                  for (int rowIdx = 0; rowIdx < 2; rowIdx++) {
+                      LinearLayout row = new LinearLayout(ctx);
+                      row.setOrientation(LinearLayout.HORIZONTAL);
+                      row.setGravity(Gravity.CENTER);
+                      LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                      rlp.bottomMargin = dp(12);
+
+                      for (int col = 0; col < 5; col++) {
+                          final int hatId = rowIdx * 5 + col + 1;
+                          LinearLayout item = new LinearLayout(ctx);
+                          item.setOrientation(LinearLayout.VERTICAL);
+                          item.setGravity(Gravity.CENTER_HORIZONTAL);
+                          item.setPadding(dp(2), dp(4), dp(2), dp(4));
+
+                          final HatPreviewView pv = new HatPreviewView(ctx, hatId);
+                          pv.setSelectedHat(selectedHat == hatId);
+                          previews[hatId] = pv;
+                          item.addView(pv, new LinearLayout.LayoutParams(dp(56), dp(58)));
+
+                          TextView lbl = new TextView(ctx);
+                          lbl.setText(RedHats.NAMES[hatId]);
+                          lbl.setTextColor(fg);
+                          lbl.setTextSize(11);
+                          lbl.setSingleLine(true);
+                          lbl.setGravity(Gravity.CENTER);
+                          lbl.setPadding(0, dp(2), 0, 0);
+                          item.addView(lbl);
+
+                          item.setOnClickListener(new View.OnClickListener() {
+                              @Override
+                              public void onClick(View v) {
+                                  selectedHat = hatId;
+                                  for (int i = 1; i <= 10; i++) {
+                                      if (previews[i] != null) {
+                                          previews[i].setSelectedHat(i == selectedHat);
+                                      }
+                                  }
+                              }
+                          });
+
+                          row.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                      }
+                      root.addView(row, rlp);
+                  }
+
+                  LinearLayout btnRow = new LinearLayout(ctx);
+                  btnRow.setOrientation(LinearLayout.HORIZONTAL);
+                  btnRow.setPadding(0, dp(6), 0, 0);
+
+                  TextView removeBtn = new TextView(ctx);
+                  removeBtn.setText("Olib tashlash");
+                  removeBtn.setTextColor(fg);
+                  removeBtn.setTextSize(15);
+                  removeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                  removeBtn.setGravity(Gravity.CENTER);
+                  removeBtn.setPadding(0, dp(12), 0, dp(12));
+                  GradientDrawable rmBg = new GradientDrawable();
+                  rmBg.setColor(0x00000000);
+                  rmBg.setStroke(dp(1), 0x55888888);
+                  rmBg.setCornerRadius(dp(22));
+                  removeBtn.setBackground(rmBg);
+                  removeBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          RedHats.setHat(dialogId, RedHats.HAT_NONE);
+                          if (onDone != null) {
+                              onDone.run();
+                          }
+                          dialog.dismiss();
+                      }
+                  });
+                  LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                  lp1.rightMargin = dp(8);
+                  btnRow.addView(removeBtn, lp1);
+
+                  TextView doneBtn = new TextView(ctx);
+                  doneBtn.setText("Tayyor");
+                  doneBtn.setTextColor(0xFFFFFFFF);
+                  doneBtn.setTextSize(15);
+                  doneBtn.setTypeface(Typeface.DEFAULT_BOLD);
+                  doneBtn.setGravity(Gravity.CENTER);
+                  doneBtn.setPadding(0, dp(12), 0, dp(12));
+                  GradientDrawable dnBg = new GradientDrawable();
+                  dnBg.setColor(RED);
+                  dnBg.setCornerRadius(dp(22));
+                  doneBtn.setBackground(dnBg);
+                  doneBtn.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          RedHats.setHat(dialogId, selectedHat);
+                          if (onDone != null) {
+                              onDone.run();
+                          }
+                          dialog.dismiss();
+                      }
+                  });
+                  LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                  lp2.leftMargin = dp(8);
+                  btnRow.addView(doneBtn, lp2);
+
+                  root.addView(btnRow);
+
+                  FrameLayout wrapper = new FrameLayout(ctx);
+                  FrameLayout.LayoutParams wlp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+                  wrapper.addView(root, wlp);
+
+                  dialog.setContentView(wrapper);
+                  Window w = dialog.getWindow();
+                  if (w != null) {
+                      w.setBackgroundDrawable(new ColorDrawable(0x00000000));
+                      w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                      w.setGravity(Gravity.BOTTOM);
+                  }
+                  dialog.show();
+              }
+
+              private static class HatPreviewView extends View {
+                  private final int hatId;
+                  private boolean selected;
+                  private final Paint circlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+                  HatPreviewView(Context c, int hatId) {
+                      super(c);
+                      this.hatId = hatId;
+                      circlePaint.setColor(0xFF4B5563);
+                      ringPaint.setStyle(Paint.Style.STROKE);
+                      ringPaint.setStrokeWidth(dp(2));
+                      ringPaint.setColor(RED);
+                  }
+
+                  void setSelectedHat(boolean sel) {
+                      this.selected = sel;
+                      invalidate();
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas canvas) {
+                      super.onDraw(canvas);
+                      float cx = getWidth() / 2f;
+                      float cy = getHeight() * 0.62f;
+                      float r = Math.min(getWidth(), getHeight()) * 0.33f;
+                      canvas.drawCircle(cx, cy, r, circlePaint);
+                      if (selected) {
+                          canvas.drawCircle(cx, cy, r + dp(2), ringPaint);
+                      }
+                      RedHats.drawHat(canvas, cx, cy, r, hatId);
+                  }
+              }
+          }
+          """
+
+          MC = f"{JAVA_ROOT}/org/telegram/messenger/MessagesController.java"
+          CMC = f"{JAVA_ROOT}/org/telegram/ui/Cells/ChatMessageCell.java"
+          SA = f"{JAVA_ROOT}/org/telegram/ui/SettingsActivity.java"
+
+
+          def patch(path, old, new):
+              t = read(path)
+              n = t.count(old)
+              if n != 1:
+                  raise RuntimeError(f"{os.path.basename(path)}: {n} ta mos keldi (1 bo'lishi kerak)")
+              write(path, t.replace(old, new))
+
+
+          @step("REDgram sinflari (RedConfig, sozlamalar oynasi)")
+          def red_files():
+              d = f"{JAVA_ROOT}/org/telegram/messenger"
+              server = re.sub(r"[^A-Za-z0-9:/._-]", "", os.environ.get("REDGRAM_SERVER", "")).rstrip("/")
+              write(f"{d}/RedConfig.java", RED_CONFIG_JAVA.replace("__REDGRAM_SERVER__", server))
+              write(f"{d}/RedSettingsDialog.java", RED_DIALOG_JAVA)
+              write(f"{d}/RedAiDialog.java", RED_AI_JAVA)
+              write(f"{d}/RedHats.java", RED_HATS_JAVA)
+              write(f"{d}/RedHatPickerDialog.java", RED_HAT_PICKER_JAVA)
+              return "server: " + (server or "ko'rsatilmagan (hisoblagich o'chiq)")
+
+
+          @step("Sozlamalarda 'REDgram sozlamalari' qatori")
+          def red_settings_row():
+              old1 = "items.add(SettingCell.Factory.of(1, IconBackgroundColors.BLUE.top"
+              new1 = ('items.add(SettingCell.Factory.of(100, IconBackgroundColors.RED.top, IconBackgroundColors.RED.bottom, '
+                      'R.drawable.settings_privacy, "REDgram sozlamalari", "Qo\'shimcha imkoniyatlar"));\n        ' + old1)
+              patch(SA, old1, new1)
+              old2 = "            case 1:\n                presentSettingFragment(new UserInfoActivity());"
+              new2 = ("            case 100:\n                org.telegram.messenger.RedSettingsDialog.show(getParentActivity());\n"
+                      "                break;\n" + old2)
+              patch(SA, old2, new2)
+              return "qator va bosish qo'shildi"
+
+
+          @step("Sharpa rejimi + hisoblagich ping")
+          def red_ghost():
+              old = ("if (!ignoreSetOnline && getConnectionsManager().getPauseTime() == 0 && "
+                     "ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {")
+              new = "RedConfig.pingIfNeeded();\n            if (!RedConfig.ghost() && " + old[len("if ("):]
+              patch(MC, old, new)
+              return "online holati o'raldi"
+
+
+          @step("O'chirilgan xabarlarni saqlash")
+          def red_keep_deleted():
+              for cls in ("TL_updateDeleteMessages", "TL_updateDeleteChannelMessages"):
+                  old = "} else if (baseUpdate instanceof TL_update." + cls + ") {"
+                  new = ("} else if (baseUpdate instanceof TL_update." + cls + " && RedConfig.keepDeleted()) {\n"
+                         "                // REDgram: o'chirilgan xabarlar saqlanadi\n            " + old)
+                  patch(MC, old, new)
+              return "2 ta joy o'zgardi"
+
+
+          @step("Tahrirlangan xabarlarni saqlash")
+          def red_keep_edited():
+              old = ("                if (message.out && message.message == null) {\n"
+                     "                    message.message = \"\";\n"
+                     "                    message.attachPath = \"\";\n"
+                     "                }\n\n"
+                     "                ImageLoader.saveMessageThumbs(message);")
+              new = old.replace("                ImageLoader.saveMessageThumbs(message);",
+                                "                RedConfig.onEdited(message);\n                ImageLoader.saveMessageThumbs(message);")
+              patch(MC, old, new)
+              old2 = "boolean lastInChatList) {\n        if (attachedToWindow && !frozen) {"
+              new2 = "boolean lastInChatList) {\n        org.telegram.messenger.RedConfig.remember(messageObject);\n        if (attachedToWindow && !frozen) {"
+              patch(CMC, old2, new2)
+              return "2 ta joy o'zgardi"
+
+
+          @step("APK bloklash")
+          def red_block_apk():
+              old = "String name = FileLoader.getDocumentFileName(documentAttach);"
+              new = ("String name = (org.telegram.messenger.RedConfig.blockApk() && org.telegram.messenger.RedConfig.isApk("
+                     "documentAttach, FileLoader.getDocumentFileName(documentAttach))) ? \"APK BLOKLANDI\" : "
+                     "FileLoader.getDocumentFileName(documentAttach);")
+              patch(CMC, old, new)
+              old2 = "    void didPressButton(boolean animated, boolean video) {\n"
+              new2 = (old2 + "        if (org.telegram.messenger.RedConfig.blockApk() && documentAttach != null && "
+                      "org.telegram.messenger.RedConfig.isApk(documentAttach, FileLoader.getDocumentFileName(documentAttach))) {\n"
+                      "            return;\n        }\n")
+              patch(CMC, old2, new2)
+              return "nom va bosish bloklandi"
+
+
+
+          @step("Xatolik jurnali (ApplicationLoader)")
+          def red_crashlog():
+              if os.environ.get("REDGRAM_CRASHLOG", "1") == "0":
+                  return "o'chirilgan (REDGRAM_CRASHLOG=0)"
+              p = f"{JAVA_ROOT}/org/telegram/messenger/ApplicationLoader.java"
+              t = read(p)
+              m = re.search(r"public\s+void\s+onCreate\s*\(\s*\)\s*\{.*?super\.onCreate\(\)\s*;", t, re.S)
+              if not m:
+                  raise RuntimeError("Application.onCreate topilmadi")
+              write(p, t[:m.end()] + "\n        RedConfig.installCrashLog(this);" + t[m.end():])
+              return "yoqildi"
+
+
+          @step("Sarlavha (Telegram -> REDgram)")
+          def red_title():
+              p = f"{JAVA_ROOT}/org/telegram/ui/DialogsActivity.java"
+              t = read(p)
+              old = "ssb.setSpan(new ImageSpan(logoDrawable), 0, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);"
+              if t.count(old) != 1:
+                  raise RuntimeError(f"DialogsActivity: {t.count(old)} ta mos keldi (1 bo'lishi kerak)")
+              new = ("ssb.setSpan(new android.text.style.ForegroundColorSpan(0xFFDC2626), 0, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);\n"
+                     "                ssb.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);")
+              write(p, t.replace(old, new))
+              return "logotip rasmi o'rniga REDgram matni"
+
+
+          @step("Kirish ekrani (tg_splash_320)")
+          def red_splash320():
+              from PIL import Image, ImageDraw
+              files = glob.glob("**/res/drawable*/tg_splash_320.*", recursive=True)
+              if not files:
+                  raise RuntimeError("tg_splash_320 topilmadi")
+              S = 960
+              D = 600
+              img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+              big = Image.new("L", (D * 4, D * 4), 0)
+              ImageDraw.Draw(big).ellipse([0, 0, D * 4 - 1, D * 4 - 1], fill=255)
+              circle = big.resize((D, D), Image.LANCZOS)
+              off = (S - D) // 2
+              img.paste((8, 8, 10, 255), (off, off), circle)
+              plane = Image.open(io.BytesIO(base64.b64decode(PLANE_B64))).convert("L").resize((D, D), Image.LANCZOS)
+              img.paste((237, 32, 48, 255), (off, off), plane)
+              raster = [p for p in files if p.lower().endswith((".png", ".webp"))]
+              for p in files:
+                  if p not in raster:
+                      os.remove(p)
+              for p in raster:
+                  try:
+                      size_px = Image.open(p).size
+                  except Exception:  # noqa: BLE001
+                      continue
+                  im = img.resize(size_px, Image.LANCZOS)
+                  if p.lower().endswith(".webp"):
+                      im.save(p, "WEBP", lossless=True)
+                  else:
+                      im.save(p, "PNG")
+              if not raster:
+                  os.makedirs(f"{RES_ROOT}/drawable-nodpi", exist_ok=True)
+                  img.save(f"{RES_ROOT}/drawable-nodpi/tg_splash_320.png")
+              return f"{len(files)} ta fayl: qora doira + qizil samolyot"
+
+
+          @step("Hisob ikonkasi (ic_launcher_dr)")
+          def red_account_icon():
+              from PIL import Image
+              files = glob.glob("**/res/drawable-*dpi/ic_launcher_dr.*", recursive=True)
+              if not files:
+                  raise RuntimeError("ic_launcher_dr topilmadi")
+              for p in files:
+                  subprocess.run(["git", "checkout", "--", p], capture_output=True)
+              src = Image.open(io.BytesIO(base64.b64decode(ICON_B64))).convert("RGBA")
+              n = 0
+              for p in files:
+                  try:
+                      size_px = Image.open(p).size
+                  except Exception:  # noqa: BLE001
+                      continue
+                  im = src.resize(size_px, Image.LANCZOS)
+                  if p.lower().endswith(".webp"):
+                      im.save(p, "WEBP", lossless=True)
+                  else:
+                      im.save(p, "PNG")
+                  n += 1
+              return f"{n} ta fayl REDgram ikonkasiga almashtirildi"
+
+
+          @step("Manifest (zaxira nusxa o'chiq, http havolalar saqlanadi)")
+          def red_manifest():
+              mans = glob.glob("**/src/main/AndroidManifest.xml", recursive=True)
+              for p in mans:
+                  subprocess.run(["git", "checkout", "--", p], capture_output=True)
+              n = 0
+              for p in mans:
+                  t = read(p)
+                  s2 = t.replace('android:allowBackup="true"', 'android:allowBackup="false"')
+                  if s2 != t:
+                      write(p, s2)
+                      n += 1
+              for p in glob.glob("**/src/main/res/xml/network_security_config.xml", recursive=True):
+                  subprocess.run(["git", "checkout", "--", p], capture_output=True)
+              if n == 0:
+                  raise RuntimeError("allowBackup topilmadi")
+              return f"{n} ta manifest: allowBackup=false"
+
+
+          @step("Qo'shimcha recon (sarlavha, intro)")
+          def recon2():
+              os.makedirs("recon", exist_ok=True)
+              for name in ("IntroActivity.java", "DialogStoriesCell.java", "StoriesController.java"):
+                  for p in glob.glob(f"**/{name}", recursive=True)[:1]:
+                      shutil.copy(p, "recon/" + name)
+              pats = ["telegram_logo", "R.string.AppName", "Page1Title", "intro_", '"Telegram"']
+              with open("recon/grep2.txt", "w") as f:
+                  for pat in pats:
+                      out = subprocess.run(["grep", "-rnF", "--include=*.java", "--include=*.xml", pat, "TMessagesProj/src/main"],
+                                           capture_output=True, text=True).stdout.splitlines()[:60]
+                      f.write(f"\n##### {pat}\n" + "\n".join(o[:200] for o in out) + "\n")
+              names = sorted(glob.glob("TMessagesProj/src/main/res/drawable*/intro_*") + glob.glob("TMessagesProj/src/main/res/drawable*/telegram_*"))
+              write("recon/intro_files.txt", "\n".join(names))
+              return f"{len(names)} ta rasm ro'yxatga olindi"
+
+
+          @step("Stories sarlavhasi (DialogStoriesCell)")
+          def red_stories_title():
+              p = f"{JAVA_ROOT}/org/telegram/ui/Stories/DialogStoriesCell.java"
+              t = read(p)
+              old = "telegramLogoView.setImageResource(R.drawable.telegram_logo_2);"
+              if t.count(old) != 1:
+                  raise RuntimeError(f"DialogStoriesCell: {t.count(old)} ta mos keldi (1 bo'lishi kerak)")
+              new = "telegramLogoView.setImageBitmap(org.telegram.messenger.RedConfig.wordmark(dp(90), dp(22)));"
+              write(p, t.replace(old, new))
+              return "pastga tortganda REDgram matni"
+
+
+          @step("Intro sarlavhasi va qora doira (IntroActivity)")
+          def red_intro_java():
+              p = f"{JAVA_ROOT}/org/telegram/ui/IntroActivity.java"
+              t = read(p)
+              old1 = "ssb.setSpan(new ImageSpan(logoDrawable), 0, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);"
+              old2 = "paint.setColor(ThemeColors.TELEGRAM_COLOR);"
+              for o in (old1, old2):
+                  if t.count(o) != 1:
+                      raise RuntimeError(f"IntroActivity: '{o[:40]}' {t.count(o)} ta mos keldi (1 bo'lishi kerak)")
+              t = t.replace(old1, 'ssb.replace(0, ssb.length(), "REDgram");')
+              t = t.replace(old2, "paint.setColor(0xFF08080A);")
+              write(p, t)
+              return "sarlavha REDgram, doira qora"
+
+
+          @step("Intro rasmlari (qizil samolyot, qizil animatsiya)")
+          def red_intro_images():
+              from PIL import Image
+              import numpy as np
+              planes = glob.glob("**/res/drawable*/intro_tg_plane.*", recursive=True)
+              if not planes:
+                  raise RuntimeError("intro_tg_plane topilmadi")
+              def save(im, p):
+                  if p.lower().endswith(".webp"):
+                      im.save(p, "WEBP", lossless=True)
+                  else:
+                      im.save(p, "PNG")
+              for p in planes:
+                  im = Image.open(p).convert("RGBA")
+                  a = np.asarray(im).astype(np.float32)
+                  g = a[..., :3].mean(-1, keepdims=True) / 255.0
+                  a[..., :3] = np.clip(np.array([237, 32, 48], dtype=np.float32) * g, 0, 255)
+                  save(Image.fromarray(a.astype("uint8"), "RGBA"), p)
+              n = 0
+              for p in glob.glob("**/res/drawable*/intro_*.*", recursive=True):
+                  if "intro_tg_plane" in p or not p.lower().endswith((".webp", ".png")):
+                      continue
+                  try:
+                      im = Image.open(p).convert("RGBA")
+                  except Exception:  # noqa: BLE001
+                      continue
+                  alpha = im.getchannel("A")
+                  h, s2, v = [np.array(c) for c in im.convert("RGB").convert("HSV").split()]
+                  m = (h >= 120) & (h <= 188) & (s2 >= 64)
+                  if not m.any():
+                      continue
+                  h[m] = 252
+                  out = Image.merge("HSV", [Image.fromarray(x) for x in (h, s2, v)]).convert("RGB")
+                  out.putalpha(alpha)
+                  save(out, p)
+                  n += 1
+              return f"{len(planes)} ta samolyot, {n} ta animatsiya rasmi qizilga o'zgardi"
+
+
+          @step("Qo'shimcha recon 3 (kirish ekrani)")
+          def recon3():
+              os.makedirs("recon", exist_ok=True)
+              for name in ("LoginActivity.java", "ConnectionsManager.java", "DialogCell.java", "AvatarDrawable.java", "ProfileActivity.java", "ChatAvatarContainer.java"):
+                  for p in glob.glob(f"**/{name}", recursive=True)[:1]:
+                      shutil.copy(p, "recon/" + name)
+              pats = ["TL_auth_importBotAuthorization", "importBotAuthorization", "TL_auth_signIn", "onAuthSuccess", "new LoginActivity", "R.string.Discuss", "R.string.ChannelLeave", "R.string.VoipGroupMute", "ProfileActivity("]
+              with open("recon/grep3.txt", "w") as f:
+                  for pat in pats:
+                      out = subprocess.run(["grep", "-rnF", "--include=*.java", pat, "TMessagesProj/src/main"],
+                                           capture_output=True, text=True).stdout.splitlines()[:60]
+                      f.write(f"\n##### {pat}\n" + "\n".join(o[:200] for o in out) + "\n")
+              return "tayyor"
+
+
+          @step("Bot tokeni bilan kirish (LoginActivity)")
+          def red_bot_login():
+              tl = read(f"{JAVA_ROOT}/org/telegram/tgnet/TLRPC.java")
+              i = tl.find("public static class TL_auth_signIn extends TLObject {")
+              if i < 0:
+                  raise RuntimeError("TL_auth_signIn topilmadi")
+              j = tl.find("public static class ", i + 40)
+              block = tl[i:j if j > 0 else i + 3000]
+              if "public void serializeToStream(AbstractSerializedData stream)" not in block or "deserializeResponse" not in block:
+                  raise RuntimeError("TL_auth_signIn tuzilishi kutilgandek emas")
+              write(f"{JAVA_ROOT}/org/telegram/messenger/RedBotLogin.java", """package org.telegram.messenger;
+
+          import org.telegram.tgnet.AbstractSerializedData;
+          import org.telegram.tgnet.TLRPC;
+
+          /** auth.importBotAuthorization (bot tokeni bilan kirish). Javob turi auth.signIn bilan bir xil. */
+          public class RedBotLogin extends TLRPC.TL_auth_signIn {
+              public String botToken;
+
+              public RedBotLogin(String botToken) {
+                  this.botToken = botToken;
+              }
+
+              @Override
+              public void serializeToStream(AbstractSerializedData stream) {
+                  stream.writeInt32(0x67a3ff2c);
+                  stream.writeInt32(0);
+                  stream.writeInt32(BuildVars.APP_ID);
+                  stream.writeString(BuildVars.APP_HASH);
+                  stream.writeString(botToken);
+              }
+          }
+          """)
+              p = f"{JAVA_ROOT}/org/telegram/ui/LoginActivity.java"
+              methods = """    private void redgramAskBotToken() {
+                  if (getParentActivity() == null) {
+                      return;
+                  }
+                  final android.widget.EditText input = new android.widget.EditText(getParentActivity());
+                  input.setHint("123456:ABC-DEF...");
+                  input.setSingleLine(true);
+                  input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity());
+                  builder.setTitle("Bot tokeni bilan kirish");
+                  builder.setMessage("@BotFather bergan tokenni kiriting. Faqat o'zingizning botingiz tokenini ishlating. Token Telegramning o'ziga yuboriladi.");
+                  builder.setView(input);
+                  builder.setPositiveButton("Kirish", (dialogInterface, i) -> redgramBotLogin(input.getText().toString().trim()));
+                  builder.setNegativeButton("Bekor qilish", null);
+                  showDialog(builder.create());
+              }
+
+              private void redgramBotLogin(String token) {
+                  if (token == null || !token.matches("\\\\d+:[A-Za-z0-9_-]{20,}")) {
+                      android.widget.Toast.makeText(getParentActivity(), "Token noto'g'ri ko'rinadi", android.widget.Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  final TLObject req = new org.telegram.messenger.RedBotLogin(token);
+                  ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+                      if (response instanceof TLRPC.TL_auth_authorization) {
+                          onAuthSuccess((TLRPC.TL_auth_authorization) response);
+                      } else if (getParentActivity() != null) {
+                          android.widget.Toast.makeText(getParentActivity(), "Kirib bo'lmadi: " + (error != null ? error.text : "xato"), android.widget.Toast.LENGTH_LONG).show();
+                      }
+                  }));
+              }
+
+          """
+              anchor1 = "    private void onAuthSuccess(TLRPC.TL_auth_authorization res) {"
+              t = read(p)
+              if t.count(anchor1) != 1:
+                  raise RuntimeError(f"LoginActivity onAuthSuccess: {t.count(anchor1)} ta mos keldi")
+              t = t.replace(anchor1, methods + anchor1)
+              anchor2 = "            final boolean allowTestBackend = (BuildVars.DEBUG_VERSION"
+              if t.count(anchor2) != 1:
+                  raise RuntimeError(f"LoginActivity allowTestBackend: {t.count(anchor2)} ta mos keldi")
+              button = """            if (activityMode == MODE_LOGIN) {
+                          TextView redBotLink = new TextView(context);
+                          redBotLink.setText("Bot tokeni bilan kirish");
+                          redBotLink.setTextColor(0xFFDC2626);
+                          redBotLink.setTextSize(15);
+                          redBotLink.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                          redBotLink.setGravity(Gravity.CENTER);
+                          redBotLink.setPadding(0, AndroidUtilities.dp(14), 0, AndroidUtilities.dp(14));
+                          redBotLink.setOnClickListener(v -> redgramAskBotToken());
+                          addView(redBotLink, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 16, 8, 16, 0));
+                          bottomMargin -= 24;
+                      }
+
+          """
+              t = t.replace(anchor2, button + anchor2)
+              write(p, t)
+              return "tugma va kirish funksiyasi qo'shildi"
+
+
+          @step("AI tugmasi (DialogsActivity)")
+          def red_ai_button():
+              p = f"{JAVA_ROOT}/org/telegram/ui/DialogsActivity.java"
+              t = read(p)
+              old = "optionsItem = menu.addItem(4, R.drawable.ic_ab_other);"
+              if t.count(old) != 1:
+                  raise RuntimeError(f"DialogsActivity: {t.count(old)} ta mos keldi (1 bo'lishi kerak)")
+              new = ("android.widget.TextView redAi = new android.widget.TextView(context);\n"
+                     "            redAi.setText(\"AI\");\n"
+                     "            redAi.setTextColor(0xFFDC2626);\n"
+                     "            redAi.setTextSize(13);\n"
+                     "            redAi.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);\n"
+                     "            redAi.setGravity(Gravity.CENTER);\n"
+                     "            redAi.setPadding(dp(10), 0, dp(10), 0);\n"
+                     "            redAi.setOnClickListener(v -> {\n"
+                     "                if (getParentActivity() != null) {\n"
+                     "                    org.telegram.messenger.RedAiDialog.show(getParentActivity());\n"
+                     "                }\n"
+                     "            });\n"
+                     "            menu.addView(redAi, new android.widget.LinearLayout.LayoutParams(android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, android.widget.LinearLayout.LayoutParams.MATCH_PARENT));\n"
+                     "            " + old)
+              write(p, t.replace(old, new))
+              return "AI yozuvi qo'shildi (doirasiz, kichik)"
+
+
+          @step("Chatlar ro'yxatida avatar ustida shapka (DialogCell)")
+          def red_dialog_cell_hats():
+              p = f"{JAVA_ROOT}/org/telegram/ui/Cells/DialogCell.java"
+              old = "StoriesUtilities.drawAvatarWithStory(currentDialogId, canvas, avatarImage, storyParams);"
+              new = (old + "\n"
+                     "                org.telegram.messenger.RedHats.drawForDialog(canvas, "
+                     "storyParams.originalAvatarRect.centerX(), storyParams.originalAvatarRect.centerY(), "
+                     "storyParams.originalAvatarRect.width() / 2f, currentDialogId);")
+              patch(p, old, new)
+              return "DialogCell avatariga shapka qo'shildi"
+
+
+          @step("Stories ro'yxatida avatar ustida shapka (DialogStoriesCell)")
+          def red_stories_cell_hats():
+              p = f"{JAVA_ROOT}/org/telegram/ui/Stories/DialogStoriesCell.java"
+              old = "StoriesUtilities.drawAvatarWithStory(dialogId, canvas, avatarImage, storiesController.hasStories(dialogId), params);"
+              new = (old + "\n"
+                     "                        org.telegram.messenger.RedHats.drawForDialog(canvas, "
+                     "x + finalSize / 2f, y + finalSize / 2f, finalSize / 2f, dialogId);")
+              patch(p, old, new)
+              return "Stories avatariga shapka qo'shildi"
+
+
+          @step("Chat ichidagi sarlavha avatarida shapka (ChatAvatarContainer)")
+          def red_chat_header_hats():
+              p = f"{JAVA_ROOT}/org/telegram/ui/Components/ChatAvatarContainer.java"
+              t = read(p)
+              pat = re.compile(r"(StoriesUtilities\.drawAvatarWithStory\(dialogId, canvas, imageReceiver, params\);\s*\}\s*else\s*\{\s*super\.onDraw\(canvas\);\s*\})")
+              ms = pat.findall(t)
+              if len(ms) != 1:
+                  raise RuntimeError(f"ChatAvatarContainer: {len(ms)} ta mos keldi (1 bo'lishi kerak)")
+              add = ("\n                if (parentFragment != null) {\n"
+                     "                    org.telegram.messenger.RedHats.drawForDialog(canvas, getMeasuredWidth() / 2f, "
+                     "getMeasuredHeight() / 2f, Math.min(getMeasuredWidth(), getMeasuredHeight()) / 2f, parentFragment.getDialogId());\n"
+                     "                }")
+              t = pat.sub(lambda m: m.group(1) + add, t, count=1)
+              write(p, t)
+              return "chat sarlavhasi avatariga shapka qo'shildi"
+
+
+          @step("Profil menyusida 'Shapka' bandi (ProfileActivity)")
+          def red_profile_hat_menu():
+              p = f"{JAVA_ROOT}/org/telegram/ui/ProfileActivity.java"
+              patch(p, "    private final static int edit_info = 30;",
+                    "    private final static int edit_info = 30;\n    private final static int red_hat_menu = 9901;")
+              patch(p, "otherItem.removeAllSubItems();\n        animatingItem = null;",
+                    "otherItem.removeAllSubItems();\n"
+                    "        otherItem.addSubItem(red_hat_menu, R.drawable.msg_edit, \"Shapka\");\n"
+                    "        animatingItem = null;")
+              patch(p, "                    finishFragment();\n                } else if (id == block_contact) {",
+                    "                    finishFragment();\n"
+                    "                } else if (id == red_hat_menu) {\n"
+                    "                    if (getDialogId() != 0) {\n"
+                    "                        org.telegram.messenger.RedHatPickerDialog.show(getParentActivity(), getDialogId(), () -> {\n"
+                    "                            if (avatarImage != null) {\n"
+                    "                                avatarImage.invalidate();\n"
+                    "                            }\n"
+                    "                        });\n"
+                    "                    }\n"
+                    "                } else if (id == block_contact) {")
+              return "profil menyusiga Shapka bandi qo'shildi"
+
+
+          print("\n=== REDgram branding natijalari ===")
+          for name, status, msg in RESULTS:
+              print(f"[{status}] {name} {('- ' + msg) if msg else ''}")
+          sys.exit(0)
+          PYEOF
+
+      - name: Save source snapshots for inspection
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: recon-sources
+          path: recon/
+          if-no-files-found: ignore
+
+      - name: Change package name
+        run: |
+          NEW_PKG="com.yusufcik.redgram"
+
+          echo "ESKI:"
+          grep -rn "APP_PACKAGE" gradle.properties TMessagesProj_App/build.gradle || true
+
+          # 1) APP_PACKAGE qiymatini almashtirish
+          sed -i -E "s/^([[:space:]]*APP_PACKAGE[[:space:]]*=[[:space:]]*).*/\1$NEW_PKG/" gradle.properties
+
+          # 2) .beta / .web qo'shimchalarini olib tashlash
+          sed -i '/applicationIdSuffix/d' TMessagesProj_App/build.gradle
+
+          echo "YANGI:"
+          grep -n "APP_PACKAGE" gradle.properties
+          grep -n "applicationIdSuffix" TMessagesProj_App/build.gradle || echo "suffix yo'q"
+
+          grep -qE "APP_PACKAGE[[:space:]]*=[[:space:]]*$NEW_PKG" gradle.properties || { echo "Paket nomi almashmadi"; exit 1; }
+
+          # 3) Firebase fayli bo'lsa
+          find . -name "google-services.json" -not -path "*/build/*" -print0 |
+          xargs -0 -r sed -i -E "s/\"package_name\": *\"[^\"]+\"/\"package_name\": \"$NEW_PKG\"/"
+
+      - name: Set unique version code
+        run: |
+          # Play har yuklashda versionCode oshishini talab qiladi
+          NEW_CODE=$((10000 + GITHUB_RUN_NUMBER))
+          echo "Eski:"
+          grep -n "APP_VERSION_CODE" gradle.properties || echo "APP_VERSION_CODE topilmadi"
+
+          sed -i -E "s/^([[:space:]]*APP_VERSION_CODE[[:space:]]*=[[:space:]]*).*/\1$NEW_CODE/" gradle.properties
+
+          echo "Yangi:"
+          grep -n "APP_VERSION_CODE" gradle.properties || echo "OGOHLANTIRISH: versionCode almashmadi"
+
+      - name: Prepare Gradle
+        run: chmod +x gradlew
+
+      - name: Build AAB
+        run: |
+          ./gradlew :TMessagesProj_App:bundleAfatRelease \
+            --stacktrace \
+            --no-daemon
+
+      - name: Sign AAB
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Keystore GitHub Secrets sozlanmagan."
+            exit 1
+          fi
+
+          echo "$KEYSTORE_BASE64" | base64 --decode > redgram-upload.jks
+
+          AAB=$(find TMessagesProj_App/build/outputs/bundle -name "*.aab" | head -n 1)
+
+          if [ -z "$AAB" ]; then
+            echo "AAB fayl topilmadi"
+            exit 1
+          fi
+
+          # Eski (Gradle qo'ygan) imzolarni o'chirish
+          zip -d "$AAB" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' || true
+
+          jarsigner \
+            -keystore redgram-upload.jks \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -keypass "$KEY_PASSWORD" \
+            "$AAB" "$KEY_ALIAS"
+
+          jarsigner -verify "$AAB"
+
+          # Tekshiruv 1: aynan bitta imzo bo'lishi kerak
+          SIGS=$(unzip -l "$AAB" | grep -cE 'META-INF/.*\.SF$' || true)
+          echo "Imzolar soni: $SIGS"
+          [ "$SIGS" = "1" ] || { echo "XATO: imzolar soni 1 emas"; exit 1; }
+
+          # Tekshiruv 2: paket nomi to'g'ri bo'lishi kerak
+          unzip -p "$AAB" base/manifest/AndroidManifest.xml | grep -aq "com.yusufcik.redgram" \
+            || { echo "XATO: AAB ichida paket nomi com.yusufcik.redgram emas"; exit 1; }
+
+          mkdir -p output
+          cp "$AAB" output/REDgram.aab
+
+          rm -f redgram-upload.jks
+
+      - name: Upload REDgram AAB (artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDgram-AAB
+          path: output/REDgram.aab
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Create GitHub Release (zip'siz .aab)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: REDgram build ${{ github.run_number }}
+          files: output/REDgram.aab
