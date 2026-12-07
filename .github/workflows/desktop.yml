@@ -1,0 +1,83 @@
+name: Build REDgram Desktop - 1-bosqich (tekshiruv)
+
+# 1-bosqich: Telegram Web K kodini yuklab, kerakli fayllarni yig'adi va oddiy build qilib ko'radi.
+# Natija: "desktop-recon" (matn fayllar) va "tweb-public" (tayyor veb-fayllar) artifactlari.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recon:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Telegram Web K
+        uses: actions/checkout@v4
+        with:
+          repository: morethanwords/tweb
+          # Barqaror bo'lishi uchun GitHub > Settings > Variables > Actions ga TWEB_REF (commit SHA) qo'shing.
+          ref: ${{ vars.TWEB_REF || 'master' }}
+          path: tweb
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Collect source info
+        shell: bash
+        run: |
+          mkdir -p recon
+          cd tweb
+          git rev-parse HEAD > ../recon/commit.txt
+          cp package.json ../recon/package.json || true
+          cp src/config/app.ts ../recon/app.ts || true
+          ls src/config > ../recon/config_list.txt 2>&1 || true
+          ls src/scss > ../recon/scss_list.txt 2>&1 || true
+          ls public | head -80 > ../recon/public_list.txt 2>&1 || true
+          grep -rn "API_ID\|api_id" src --include=*.ts | head -40 > ../recon/api_id.txt || true
+          grep -rln "primary-color" src/scss | head -30 > ../recon/theme_files.txt || true
+          grep -rn "^\s*--primary-color" src/scss | head -20 > ../recon/primary_color.txt || true
+          grep -rn "Telegram" src/config src/lib/langPack* 2>/dev/null | head -40 > ../recon/telegram_name.txt || true
+
+      - name: Install and build
+        id: build
+        continue-on-error: true
+        shell: bash
+        working-directory: tweb
+        run: |
+          corepack enable
+          node --version
+          (pnpm install --frozen-lockfile || pnpm install) 2>&1 | tee ../recon/install.log
+          node build 2>&1 | tee ../recon/build.log
+
+      - name: Build result
+        if: always()
+        shell: bash
+        run: |
+          echo "build natijasi: ${{ steps.build.outcome }}" | tee recon/result.txt
+          ls tweb/public 2>/dev/null | head -20 >> recon/result.txt || true
+
+      - name: Upload recon
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-recon
+          path: recon/
+          if-no-files-found: ignore
+
+      - name: Zip built web files
+        if: steps.build.outcome == 'success'
+        shell: bash
+        run: |
+          cd tweb && zip -qr ../tweb-public.zip public
+
+      - name: Upload built web files
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tweb-public
+          path: tweb-public.zip
+          compression-level: 0
