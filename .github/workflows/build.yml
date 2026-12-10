@@ -2558,6 +2558,36 @@ jobs:
           path: recon/
           if-no-files-found: ignore
 
+      - name: Remove unnecessary Play policy permissions
+        run: |
+          python3 - <<'PYFIX'
+          import glob
+          import re
+          from pathlib import Path
+
+          denied = {
+              "android.permission.REQUEST_INSTALL_PACKAGES",
+              "android.permission.READ_SMS",
+              "android.permission.RECEIVE_SMS",
+              "android.permission.SEND_SMS",
+              "android.permission.READ_CALL_LOG",
+              "android.permission.WRITE_CALL_LOG",
+          }
+          count = 0
+          for manifest in glob.glob("**/src/main/AndroidManifest.xml", recursive=True):
+              path = Path(manifest)
+              text = path.read_text(encoding="utf-8")
+              original = text
+              for permission in denied:
+                  pattern = r"\s*<uses-permission\b(?=[^>]*android:name\s*=\s*[\"']" + re.escape(permission) + r"[\"'])[^>]*/>"
+                  text = re.sub(pattern, "", text)
+              if text != original:
+                  path.write_text(text, encoding="utf-8")
+                  count += 1
+                  print("Cleaned:", manifest)
+          print(f"Manifestlar tozalandi: {count}")
+          PYFIX
+
       - name: Change package name
         run: |
           NEW_PKG="com.yusufcik.redgram"
