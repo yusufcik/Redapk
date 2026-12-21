@@ -3414,12 +3414,11 @@ jobs:
                   native = "ca-app-pub-3940256099942544/2247696110"
                   RESULTS.append("TEST rejimi: Google test reklamalari")
               else:
-                  app_id = env("ADMOB_APP_ID")
-                  banner = env("ADMOB_BANNER_ID", "ca-app-pub-6002067626611701/2083118604")
-                  native = env("ADMOB_NATIVE_ID", "ca-app-pub-6002067626611701/5799002331")
-                  if not app_id:
-                      app_id = "ca-app-pub-3940256099942544~3347511713"
-                      RESULTS.append("OGOHLANTIRISH: ADMOB_APP_ID yo'q -> test App ID ishlatildi, haqiqiy reklama chiqmaydi")
+                  # REDgram uchun yangi, doimiy AdMob ID'lari.
+                  # GitHub Variables'dagi eski ID'lar endi bu qiymatlarni o'zgartira olmaydi.
+                  app_id = "ca-app-pub-1746687741614452~3349821010"
+                  banner = "ca-app-pub-1746687741614452/8876763250"
+                  native = "ca-app-pub-1746687741614452/8106607067"
               bottom = env("ADMOB_BANNER_BOTTOM_DP", "0")
               if not re.fullmatch(r"ca-app-pub-\d{16}~\d{10}", app_id):
                   raise RuntimeError("ADMOB_APP_ID formati noto'g'ri (ca-app-pub-XXXXXXXXXXXXXXXX~YYYYYYYYYY)")
