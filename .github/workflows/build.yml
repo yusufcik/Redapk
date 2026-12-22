@@ -3511,6 +3511,29 @@ jobs:
 
           PYADS
 
+      - name: Raise minSdkVersion to 24
+        run: |
+          python3 - <<'PYSDK'
+          import glob
+          import re
+
+          pat = re.compile(r"\b(minSdk(?:Version)?)(\s*=\s*|\s+|\s*\(\s*)(\d+)")
+          for p in glob.glob("**/*.gradle", recursive=True):
+              with open(p, encoding="utf-8") as f:
+                  text = f.read()
+
+              def fix(m):
+                  if int(m.group(3)) >= 24:
+                      return m.group(0)
+                  print(f"{p}: {m.group(0)} -> 24")
+                  return m.group(1) + m.group(2) + "24"
+
+              new = pat.sub(fix, text)
+              if new != text:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(new)
+          PYSDK
+
       - name: Prepare Gradle
         run: chmod +x gradlew
 
@@ -3519,6 +3542,16 @@ jobs:
           ./gradlew :TMessagesProj_App:bundleAfatRelease \
             --stacktrace \
             --no-daemon
+
+      - name: Verify minSdkVersion
+        run: |
+          VALS=$(find TMessagesProj_App/build/intermediates -name AndroidManifest.xml -ipath '*afat*release*' \
+            -exec grep -ho 'android:minSdkVersion="[0-9]*"' {} + | grep -o '[0-9]*' | sort -u)
+          [ -n "$VALS" ] || { echo "minSdkVersion topilmadi"; exit 1; }
+          for V in $VALS; do
+            echo "minSdk: $V"
+            [ "$V" -ge 24 ] || { echo "XATO: minSdk hali $V"; exit 1; }
+          done
 
       - name: Verify no SMS/Call Log permissions in AAB
         run: |
