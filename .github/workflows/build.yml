@@ -2757,15 +2757,25 @@ jobs:
 
       - name: Set unique version code
         run: |
-          # Play har yuklashda versionCode oshishini talab qiladi
-          NEW_CODE=$((10000 + GITHUB_RUN_NUMBER))
+          # Play Console'dagi oldingi 100699 kodidan yuqori bo'lishi uchun
+          # yangi versiyalar 200000 dan boshlanadi.
+          NEW_CODE=$((200000 + GITHUB_RUN_NUMBER))
           echo "Eski:"
-          grep -n "APP_VERSION_CODE" gradle.properties || echo "APP_VERSION_CODE topilmadi"
+          grep -n "APP_VERSION_CODE" gradle.properties || true
+
+          if ! grep -qE '^[[:space:]]*APP_VERSION_CODE[[:space:]]*=' gradle.properties; then
+            echo "XATO: gradle.properties ichida APP_VERSION_CODE topilmadi"
+            exit 1
+          fi
 
           sed -i -E "s/^([[:space:]]*APP_VERSION_CODE[[:space:]]*=[[:space:]]*).*/\1$NEW_CODE/" gradle.properties
 
           echo "Yangi:"
-          grep -n "APP_VERSION_CODE" gradle.properties || echo "OGOHLANTIRISH: versionCode almashmadi"
+          grep -n "APP_VERSION_CODE" gradle.properties
+          grep -qE "^[[:space:]]*APP_VERSION_CODE[[:space:]]*=[[:space:]]*$NEW_CODE[[:space:]]*$" gradle.properties || {
+            echo "XATO: versionCode yangilanmadi"
+            exit 1
+          }
 
       - name: Add AdMob ads (banner + native in chat list)
         env:
@@ -3453,10 +3463,18 @@ jobs:
                           'android:value="' + app_id + '"/>')
                   t = t[:m.end()] + meta + t[m.end():]
 
-              def drop_ad_id(mm):
-                  s = mm.group(0)
-                  return "" if 'tools:node="remove"' in s else s
-              t = re.sub(r"\s*<uses-permission\b[^>]*gms\.permission\.AD_ID[^>]*/>", drop_ad_id, t)
+              # AD_ID ruxsatini saqlash/qo'shish: AdMob reklama identifikatoridan
+              # foydalanadi. Oldingi kod bu ruxsatni o'chirib yuborayotgan edi.
+              ad_id_permission = "com.google.android.gms.permission.AD_ID"
+              ad_id_rx = re.compile(
+                  r"<uses-permission\b(?=[^>]*android:name=[\"']" + re.escape(ad_id_permission) + r"[\"'])[^>]*/>")
+              t = ad_id_rx.sub("", t)
+              manifest_open = re.search(r"<manifest\b[^>]*>", t)
+              if not manifest_open:
+                  raise RuntimeError("AndroidManifest: <manifest> tegi topilmadi")
+              t = (t[:manifest_open.end()] +
+                   '\n    <uses-permission android:name="' + ad_id_permission + '"/>' +
+                   t[manifest_open.end():])
               edits[mp] = t
 
               # 3) tekshiruvlar
@@ -3510,6 +3528,41 @@ jobs:
               print(r)
 
           PYADS
+
+      - name: Ensure AdMob AD_ID permission in app manifests
+        run: |
+          python3 - <<'PYADID'
+          from pathlib import Path
+          import re
+
+          permission = "com.google.android.gms.permission.AD_ID"
+          manifests = [
+              Path("TMessagesProj/src/main/AndroidManifest.xml"),
+              Path("TMessagesProj_App/src/main/AndroidManifest.xml"),
+          ]
+          found = 0
+          for path in manifests:
+              if not path.exists():
+                  print("Manifest topilmadi, o'tkazildi:", path)
+                  continue
+              text = path.read_text(encoding="utf-8")
+              # Avval tools:node=remove bilan belgilangan AD_ID qatorini ham olib tashlaymiz.
+              rx = re.compile(
+                  r"\s*<uses-permission(?:-sdk-23)?\b(?=[^>]*android:name=[\"']" +
+                  re.escape(permission) + r"[\"'])[^>]*/>")
+              text = rx.sub("", text)
+              opening = re.search(r"<manifest\b[^>]*>", text)
+              if not opening:
+                  raise SystemExit("XATO: manifest tegi topilmadi: " + str(path))
+              text = (text[:opening.end()] +
+                      '\n    <uses-permission android:name="' + permission + '"/>' +
+                      text[opening.end():])
+              path.write_text(text, encoding="utf-8")
+              found += 1
+              print("AD_ID ruxsati qo'shildi:", path)
+          if found == 0:
+              raise SystemExit("XATO: hech bir app manifest topilmadi")
+          PYADID
 
       - name: Raise minSdkVersion to 24
         run: |
