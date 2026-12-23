@@ -3529,6 +3529,81 @@ jobs:
 
           PYADS
 
+      - name: Move banner into chat list
+        run: |
+          python3 - <<'PYMOVE'
+          import re
+
+          P = "TMessagesProj/src/main/java/org/telegram/messenger/RedAds.java"
+          with open(P, encoding="utf-8") as f:
+              t = f.read()
+
+
+          def sub(pattern, new):
+              global t
+              t, n = re.subn(pattern, lambda m: new, t, flags=re.S)
+              if n != 1:
+                  raise SystemExit("XATO: %d ta mos keldi: %s" % (n, pattern))
+
+
+          METHOD = r'''private static final int BANNER_POS = 8;   // banner nechanchi chatdan oldin
+
+              private static void placeBanner(RecyclerView rv) {
+                  try {
+                      if (!bannerReady || banner == null || !(rv.getParent() instanceof FrameLayout)) {
+                          return;
+                      }
+                      FrameLayout parent = (FrameLayout) rv.getParent();
+                      View anchor = null;
+                      for (int i = 0; i < rv.getChildCount(); i++) {
+                          View c = rv.getChildAt(i);
+                          if (rv.getChildAdapterPosition(c) == BANNER_POS) {
+                              anchor = c;
+                              break;
+                          }
+                      }
+                      if (banner.getParent() != parent) {
+                          if (anchor == null || !rv.isShown() || parent.getTranslationX() != 0f) {
+                              return;
+                          }
+                          if (banner.getParent() instanceof ViewGroup) {
+                              ((ViewGroup) banner.getParent()).removeView(banner);
+                          }
+                          parent.addView(banner, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                                  ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+                      }
+                      if (anchor == null) {
+                          banner.setVisibility(View.INVISIBLE);
+                          return;
+                      }
+                      float y = rv.getTop() + rv.getTranslationY() + anchor.getTop() + anchor.getTranslationY()
+                              - bannerPx - dp(4);
+                      // tepadagi panel yoki pastdagi menyu/tugmalar ustiga chiqsa yashiriladi
+                      float minY = rv.getTop() + rv.getPaddingTop();
+                      float maxY = rv.getTop() + rv.getHeight() - Math.max(rv.getPaddingBottom(), dp(140));
+                      banner.setTranslationY(y);
+                      banner.setVisibility(y >= minY && y + bannerPx <= maxY ? View.VISIBLE : View.INVISIBLE);
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              private static int dp(int v) {'''
+
+          # ekran pastiga qo'shishni olib tashlash
+          sub(r"FrameLayout\.LayoutParams lp = new FrameLayout\.LayoutParams\(ViewGroup\.LayoutParams\.WRAP_CONTENT,.*?(?=banner\.resume\(\);)", "")
+          # ro'yxat ichida banner uchun joy ochish
+          sub(r"pos == count - 1", "pos == BANNER_POS && count > BANNER_POS + 1")
+          sub(r"out\.bottom \+= bannerPx;", "out.top += bannerPx + dp(8);")
+          sub(r"place\(rv\);", "place(rv);\n                placeBanner(rv);")
+          sub(r"private static int dp\(int v\) \{", METHOD)
+          # native reklama matni kesilmasligi uchun
+          sub(r"body\.setMaxLines\(2\);", "body.setMaxLines(1);")
+
+          with open(P, "w", encoding="utf-8") as f:
+              f.write(t)
+          print("Banner chatlar orasiga ko'chirildi")
+          PYMOVE
+
       - name: Ensure AdMob AD_ID permission in app manifests
         run: |
           python3 - <<'PYADID'
