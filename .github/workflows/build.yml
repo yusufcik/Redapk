@@ -3604,6 +3604,25 @@ jobs:
           print("Banner chatlar orasiga ko'chirildi")
           PYMOVE
 
+      - name: AdMob debug (xatoni ekranda ko'rsatish)
+        if: vars.ADMOB_DEBUG == '1'
+        run: |
+          python3 - <<'PYDBG'
+          P = "TMessagesProj/src/main/java/org/telegram/messenger/RedAds.java"
+          with open(P, encoding="utf-8") as f:
+              t = f.read()
+          for kind in ("banner", "native"):
+              old = 'FileLog.d("RedAds %s: " + error.getMessage());' % kind
+              if t.count(old) != 1:
+                  raise SystemExit("XATO: topilmadi: " + old)
+              new = old + ('\nandroid.widget.Toast.makeText(uiActivity, "%s xato " + error.getCode() + ": " + error.getMessage(), '
+                           'android.widget.Toast.LENGTH_LONG).show();') % kind
+              t = t.replace(old, new)
+          with open(P, "w", encoding="utf-8") as f:
+              f.write(t)
+          print("AdMob debug yoqildi")
+          PYDBG
+
       - name: Ensure AdMob AD_ID permission in app manifests
         run: |
           python3 - <<'PYADID'
