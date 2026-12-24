@@ -3618,6 +3618,14 @@ jobs:
               new = old + ('\nandroid.widget.Toast.makeText(uiActivity, "%s xato " + error.getCode() + ": " + error.getMessage(), '
                            'android.widget.Toast.LENGTH_LONG).show();') % kind
               t = t.replace(old, new)
+          for anchor, msg in (("uiActivity = a;", "1: reklama kodi ishga tushdi"),
+                              ("banner.loadAd(new AdRequest.Builder().build());", "2: banner so'rovi ketdi"),
+                              ("loader.loadAd(new AdRequest.Builder().build());", "3: native so'rovi ketdi"),
+                              ("bannerReady = true;", "4: banner yuklandi"),
+                              ("nativeReady = true;", "5: native yuklandi")):
+              if t.count(anchor) != 1:
+                  raise SystemExit("XATO: topilmadi: " + anchor)
+              t = t.replace(anchor, anchor + '\nandroid.widget.Toast.makeText(uiActivity, "%s", android.widget.Toast.LENGTH_LONG).show();' % msg)
           with open(P, "w", encoding="utf-8") as f:
               f.write(t)
           print("AdMob debug yoqildi")
