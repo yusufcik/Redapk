@@ -3427,8 +3427,8 @@ jobs:
                   # GitHub Actions Variables'dagi ID'lar ishlatiladi.
                   # Variables bo'sh bo'lsa, quyidagi REDgram ID'lari zaxira sifatida olinadi.
                   app_id = env("ADMOB_APP_ID", "ca-app-pub-1746687741614452~3349821010")
-                  banner = env("ADMOB_BANNER_ID", "ca-app-pub-1746687741614452/8876763250")
-                  native = env("ADMOB_NATIVE_ID", "ca-app-pub-1746687741614452/8106607067")
+                  banner = env("ADMOB_BANNER_ID", "ca-app-pub-1746687741614452/6094287869")
+                  native = env("ADMOB_NATIVE_ID", "ca-app-pub-1746687741614452/2962013012")
               bottom = env("ADMOB_BANNER_BOTTOM_DP", "0")
               if not re.fullmatch(r"ca-app-pub-\d{16}~\d{10}", app_id):
                   raise RuntimeError("ADMOB_APP_ID formati noto'g'ri (ca-app-pub-XXXXXXXXXXXXXXXX~YYYYYYYYYY)")
