@@ -2777,64 +2777,118 @@ jobs:
             exit 1
           }
 
-      - name: Add Unity LevelPlay banner
+      - name: Add AdMob ads (banner + native in chat list)
         env:
-          LEVELPLAY_APP_KEY: ${{ vars.LEVELPLAY_APP_KEY }}
-          LEVELPLAY_BANNER_ID: ${{ vars.LEVELPLAY_BANNER_ID }}
-          ADS_DEBUG: ${{ vars.ADS_DEBUG }}
+          ADMOB_APP_ID: ${{ vars.ADMOB_APP_ID }}
+          ADMOB_BANNER_ID: ${{ vars.ADMOB_BANNER_ID }}
+          ADMOB_NATIVE_ID: ${{ vars.ADMOB_NATIVE_ID }}
+          ADMOB_TEST: ${{ vars.ADMOB_TEST }}
+          ADMOB_SDK_VERSION: ${{ vars.ADMOB_SDK_VERSION }}
+          ADMOB_BANNER_BOTTOM_DP: ${{ vars.ADMOB_BANNER_BOTTOM_DP }}
         run: |
-          python3 - <<'PYLP'
+          python3 - <<'PYADS'
+          import glob
           import os
           import re
 
           JAVA_ROOT = "TMessagesProj/src/main/java"
+          RESULTS = []
 
-          JAVA = r"""package org.telegram.messenger;
+
+          def rd(p):
+              with open(p, encoding="utf-8") as f:
+                  return f.read()
+
+
+          def wr(p, t):
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(t)
+
+
+          def env(k, d=""):
+              return (os.environ.get(k) or "").strip() or d
+
+
+          JAVA_TEMPLATE = r'''package org.telegram.messenger;
 
           import android.app.Activity;
+          import android.graphics.Outline;
           import android.graphics.Rect;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.text.TextUtils;
+          import android.util.DisplayMetrics;
           import android.view.Gravity;
           import android.view.View;
           import android.view.ViewGroup;
+          import android.view.ViewOutlineProvider;
           import android.view.ViewTreeObserver;
+          import android.view.WindowInsets;
           import android.widget.FrameLayout;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
 
           import androidx.recyclerview.widget.RecyclerView;
 
-          import com.unity3d.mediation.LevelPlay;
-          import com.unity3d.mediation.LevelPlayAdError;
-          import com.unity3d.mediation.LevelPlayAdInfo;
-          import com.unity3d.mediation.LevelPlayAdSize;
-          import com.unity3d.mediation.LevelPlayConfiguration;
-          import com.unity3d.mediation.LevelPlayInitError;
-          import com.unity3d.mediation.LevelPlayInitListener;
-          import com.unity3d.mediation.LevelPlayInitRequest;
-          import com.unity3d.mediation.banner.LevelPlayBannerAdView;
-          import com.unity3d.mediation.banner.LevelPlayBannerAdViewListener;
+          import com.google.android.gms.ads.AdListener;
+          import com.google.android.gms.ads.AdLoader;
+          import com.google.android.gms.ads.AdRequest;
+          import com.google.android.gms.ads.AdSize;
+          import com.google.android.gms.ads.AdView;
+          import com.google.android.gms.ads.LoadAdError;
+          import com.google.android.gms.ads.MobileAds;
+          import com.google.android.gms.ads.nativead.NativeAd;
+          import com.google.android.gms.ads.nativead.NativeAdOptions;
+          import com.google.android.gms.ads.nativead.NativeAdView;
 
           import org.telegram.ui.ActionBar.BaseFragment;
+          import org.telegram.ui.ActionBar.Theme;
 
+          import java.util.ArrayList;
           import java.util.WeakHashMap;
 
-          /** REDgram: Unity LevelPlay banneri, chatlar ro'yxati orasida. */
+          /**
+           * REDgram: AdMob reklamalari.
+           *  - Banner: chatlar ro'yxati ekrani ochiq turganda pastda.
+           *  - Native: chatlar orasida (AD_POS - o'rinda), oddiy chat qatoriga o'xshash karta.
+           * Hamma narsa xavfsiz: xato bo'lsa ilova ishlashda davom etadi.
+           */
           public class RedAds {
 
-              private static final String APP_KEY = "__KEY__";
               private static final String BANNER_ID = "__BANNER_ID__";
-              private static final boolean DEBUG = __DEBUG__;
-              private static final int BANNER_POS = 8;   // banner nechanchi chatdan oldin
+              private static final String NATIVE_ID = "__NATIVE_ID__";
+              private static final int AD_POS = 2;                 // nechanchi chatdan oldin (0 dan boshlanadi)
+              private static final int BANNER_BOTTOM_DP = __BOTTOM_DP__;   // pastki tugmalar paneli bo'lsa, shuncha dp yuqoriga
+              private static final int SLOT_DP = 92;               // native uchun ajratilgan balandlik
+              private static final int CARD_DP = 84;               // karta balandligi
+              private static final int RED = 0xFFDC2626;
 
-              private static boolean initStarted;
-              private static boolean initDone;
+              private static boolean sdkReady;
+              private static Activity uiActivity;
+
+              private static AdView banner;
               private static boolean bannerReady;
-              private static int retry;
-              private static Activity activity;
-              private static LevelPlayBannerAdView banner;
+              private static int bannerPx;
+
+              private static NativeAd nativeAd;
+              private static NativeAdView nativeView;
+              private static boolean nativeReady;
+              private static boolean nativeLoading;
+              private static int nativeRetry;
+              private static TextView tvHeadline, tvBody, tvBadge, tvCta;
+              private static GradientDrawable bgCard, bgCta;
+              private static int cFg, cGray, cCard, cAcc;
 
               private static final WeakHashMap<View, Boolean> roots = new WeakHashMap<>();
               private static final WeakHashMap<RecyclerView, Boolean> lists = new WeakHashMap<>();
 
-              public static void attach(BaseFragment f) {
+              private static int dp(int v) {
+                  return AndroidUtilities.dp(v);
+              }
+
+              // ------------------------------------------------------------------ kirish nuqtasi
+              public static void attach(final BaseFragment f) {
                   try {
                       if (f != null) {
                           poll(f, 0);
@@ -2845,131 +2899,398 @@ jobs:
               }
 
               private static void poll(final BaseFragment f, final int n) {
-                  AndroidUtilities.runOnUIThread(() -> {
-                      try {
-                          View root = f.getFragmentView();
-                          Activity a = f.getParentActivity();
-                          if (root == null || a == null) {
-                              if (n < 40) {
-                                  poll(f, n + 1);
+                  AndroidUtilities.runOnUIThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              View v = f.getFragmentView();
+                              Activity a = f.getParentActivity();
+                              if (v == null || a == null) {
+                                  if (n < 40) {
+                                      poll(f, n + 1);
+                                  }
+                                  return;
                               }
-                              return;
+                              install(a, v);
+                          } catch (Throwable e) {
+                              FileLog.e(e);
                           }
-                          install(a, root);
-                      } catch (Throwable e) {
-                          FileLog.e(e);
                       }
                   }, 150);
               }
 
               private static void install(Activity a, final View root) {
-                  activity = a;
-                  init();
+                  uiActivity = a;
                   if (roots.containsKey(root)) {
                       return;
                   }
                   roots.put(root, true);
+                  if (!sdkReady) {
+                      sdkReady = true;
+                      try {
+                          MobileAds.initialize(a, status -> { });
+                      } catch (Throwable e) {
+                          FileLog.e(e);
+                      }
+                  }
+                  loadNative();
+                  root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                      @Override
+                      public void onViewAttachedToWindow(View v) {
+                          refreshBanner();
+                      }
+
+                      @Override
+                      public void onViewDetachedFromWindow(View v) {
+                          refreshBanner();
+                      }
+                  });
                   root.getViewTreeObserver().addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener() {
                       private long last;
 
                       @Override
                       public void onGlobalLayout() {
                           long now = System.currentTimeMillis();
-                          if (now - last >= 600) {
-                              last = now;
-                              scan(root);
+                          if (now - last < 600) {
+                              return;
                           }
+                          last = now;
+                          scan(root);
                       }
                   });
                   for (int i = 0; i < 4; i++) {
-                      AndroidUtilities.runOnUIThread(() -> scan(root), 300 + i * 900L);
+                      AndroidUtilities.runOnUIThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              scan(root);
+                          }
+                      }, 300 + i * 900L);
                   }
+                  refreshBanner();
               }
 
-              private static void init() {
-                  if (initDone) {
-                      createBanner();
-                      return;
-                  }
-                  if (initStarted || activity == null) {
-                      return;
-                  }
-                  initStarted = true;
-                  try {
-                      LevelPlayInitRequest request = new LevelPlayInitRequest.Builder(APP_KEY).build();
-                      LevelPlay.init(activity.getApplicationContext(), request, new LevelPlayInitListener() {
-                          @Override
-                          public void onInitSuccess(LevelPlayConfiguration configuration) {
-                              initDone = true;
-                              createBanner();
+              // ------------------------------------------------------------------ banner
+              private static void refreshBanner() {
+                  AndroidUtilities.runOnUIThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              boolean any = false;
+                              for (View r : new ArrayList<>(roots.keySet())) {
+                                  if (r != null && r.isAttachedToWindow()) {
+                                      any = true;
+                                      break;
+                                  }
+                              }
+                              if (any && uiActivity != null) {
+                                  showBanner(uiActivity);
+                              } else if (banner != null) {
+                                  banner.setVisibility(View.GONE);
+                                  banner.pause();
+                              }
+                          } catch (Throwable e) {
+                              FileLog.e(e);
                           }
+                      }
+                  }, 80);
+              }
 
-                          @Override
-                          public void onInitFailed(LevelPlayInitError error) {
-                              report("init: " + error);
-                              AndroidUtilities.runOnUIThread(() -> {
-                                  initStarted = false;
-                                  init();
-                              }, 60000L);
-                          }
-                      });
+              private static int navInset(Activity a, View content) {
+                  try {
+                      View decor = a.getWindow().getDecorView();
+                      WindowInsets wi = decor.getRootWindowInsets();
+                      if (wi == null) {
+                          return 0;
+                      }
+                      int ins = wi.getSystemWindowInsetBottom();
+                      int[] loc = new int[2];
+                      content.getLocationInWindow(loc);
+                      int gap = decor.getHeight() - (loc[1] + content.getHeight());
+                      return Math.max(0, ins - Math.max(0, gap));
                   } catch (Throwable e) {
-                      FileLog.e(e);
+                      return 0;
                   }
               }
 
-              private static void createBanner() {
-                  if (banner != null || activity == null) {
+              private static void showBanner(Activity a) {
+                  if (BANNER_ID.length() < 10) {
                       return;
                   }
-                  try {
-                      LevelPlayBannerAdView.Config config = new LevelPlayBannerAdView.Config.Builder()
-                              .setAdSize(LevelPlayAdSize.BANNER)
-                              .build();
-                      banner = new LevelPlayBannerAdView(activity, BANNER_ID, config);
-                      banner.setBannerListener(new LevelPlayBannerAdViewListener() {
+                  View c = a.findViewById(android.R.id.content);
+                  if (!(c instanceof FrameLayout)) {
+                      return;
+                  }
+                  FrameLayout content = (FrameLayout) c;
+                  if (banner == null) {
+                      banner = new AdView(a);
+                      banner.setAdUnitId(BANNER_ID);
+                      DisplayMetrics dm = a.getResources().getDisplayMetrics();
+                      AdSize size = AdSize.getCurrentOrientationAnchoredAdaptiveBannerAdSize(a, (int) (dm.widthPixels / dm.density));
+                      banner.setAdSize(size);
+                      bannerPx = size.getHeightInPixels(a);
+                      banner.setAdListener(new AdListener() {
                           @Override
-                          public void onAdLoaded(LevelPlayAdInfo info) {
+                          public void onAdLoaded() {
                               bannerReady = true;
-                              report("banner yuklandi");
-                              for (RecyclerView rv : lists.keySet()) {
-                                  rv.invalidateItemDecorations();
+                              if (banner != null && banner.getVisibility() != View.GONE) {
+                                  banner.setVisibility(View.VISIBLE);
                               }
+                              invalidateLists();
                           }
 
                           @Override
-                          public void onAdLoadFailed(LevelPlayAdError error) {
-                              report("banner: " + error);
-                              if (!bannerReady && retry++ < 5) {
-                                  AndroidUtilities.runOnUIThread(() -> banner.loadAd(), 60000L);
-                              }
+                          public void onAdFailedToLoad(LoadAdError error) {
+                              bannerReady = false;
+                              FileLog.d("RedAds banner: " + error.getMessage());
+                              invalidateLists();
                           }
-
-                          @Override
-                          public void onAdDisplayed(LevelPlayAdInfo info) { }
-
-                          public void onAdDisplayFailed(LevelPlayAdInfo info, LevelPlayAdError error) { }
-
-                          @Override
-                          public void onAdClicked(LevelPlayAdInfo info) { }
-
-                          public void onAdExpanded(LevelPlayAdInfo info) { }
-
-                          public void onAdCollapsed(LevelPlayAdInfo info) { }
-
-                          public void onAdLeftApplication(LevelPlayAdInfo info) { }
                       });
                       banner.setVisibility(View.INVISIBLE);
-                      banner.loadAd();
+                      banner.loadAd(new AdRequest.Builder().build());
+                  }
+                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                  lp.bottomMargin = dp(BANNER_BOTTOM_DP) + navInset(a, content);
+                  if (banner.getParent() != content) {
+                      if (banner.getParent() instanceof ViewGroup) {
+                          ((ViewGroup) banner.getParent()).removeView(banner);
+                      }
+                      content.addView(banner, lp);
+                  } else {
+                      banner.setLayoutParams(lp);
+                  }
+                  banner.setVisibility(bannerReady ? View.VISIBLE : View.INVISIBLE);
+                  banner.resume();
+              }
+
+              // ------------------------------------------------------------------ native
+              private static void loadNative() {
+                  if (nativeLoading || NATIVE_ID.length() < 10 || uiActivity == null) {
+                      return;
+                  }
+                  nativeLoading = true;
+                  try {
+                      AdLoader loader = new AdLoader.Builder(uiActivity, NATIVE_ID)
+                              .forNativeAd(new NativeAd.OnNativeAdLoadedListener() {
+                                  @Override
+                                  public void onNativeAdLoaded(NativeAd ad) {
+                                      nativeLoading = false;
+                                      nativeRetry = 0;
+                                      try {
+                                          showNative(ad);
+                                      } catch (Throwable e) {
+                                          FileLog.e(e);
+                                      }
+                                      // native reklama ~1 soatda eskiradi
+                                      AndroidUtilities.runOnUIThread(new Runnable() {
+                                          @Override
+                                          public void run() {
+                                              loadNative();
+                                          }
+                                      }, 55L * 60L * 1000L);
+                                  }
+                              })
+                              .withAdListener(new AdListener() {
+                                  @Override
+                                  public void onAdFailedToLoad(LoadAdError error) {
+                                      nativeLoading = false;
+                                      FileLog.d("RedAds native: " + error.getMessage());
+                                      if (nativeRetry++ < 5) {
+                                          AndroidUtilities.runOnUIThread(new Runnable() {
+                                              @Override
+                                              public void run() {
+                                                  loadNative();
+                                              }
+                                          }, 90000L);
+                                      }
+                                  }
+                              })
+                              .withNativeAdOptions(new NativeAdOptions.Builder()
+                                      .setAdChoicesPlacement(NativeAdOptions.ADCHOICES_TOP_RIGHT)
+                                      .build())
+                              .build();
+                      loader.loadAd(new AdRequest.Builder().build());
                   } catch (Throwable e) {
+                      nativeLoading = false;
                       FileLog.e(e);
                   }
               }
 
-              private static void report(String message) {
-                  FileLog.d("RedAds: " + message);
-                  if (DEBUG && activity != null) {
-                      android.widget.Toast.makeText(activity, "RedAds " + message, android.widget.Toast.LENGTH_LONG).show();
+              private static void showNative(NativeAd ad) {
+                  Activity a = uiActivity;
+                  if (a == null) {
+                      ad.destroy();
+                      return;
+                  }
+                  final int fg = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText);
+                  final int gray = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText2);
+                  final int card = Theme.getColor(Theme.key_windowBackgroundGray);
+                  final int acc = accent();
+
+                  NativeAdView v = new NativeAdView(a);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(card);
+                  bg.setCornerRadius(dp(18));
+                  v.setBackground(bg);
+
+                  LinearLayout row = new LinearLayout(a);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+                  row.setPadding(dp(12), dp(8), dp(12), dp(8));
+
+                  ImageView icon = new ImageView(a);
+                  icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  icon.setOutlineProvider(new ViewOutlineProvider() {
+                      @Override
+                      public void getOutline(View view, Outline outline) {
+                          outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(14));
+                      }
+                  });
+                  icon.setClipToOutline(true);
+                  row.addView(icon, new LinearLayout.LayoutParams(dp(56), dp(56)));
+
+                  LinearLayout col = new LinearLayout(a);
+                  col.setOrientation(LinearLayout.VERTICAL);
+                  LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                  clp.leftMargin = dp(12);
+                  clp.rightMargin = dp(8);
+                  row.addView(col, clp);
+
+                  // majburiy belgi: "Sponsored" (eng tepada)
+                  TextView badge = new TextView(a);
+                  badge.setText("Sponsored");
+                  badge.setTextSize(10);
+                  badge.setTextColor(gray);
+                  badge.setPadding(dp(6), dp(1), dp(6), dp(1));
+                  GradientDrawable bb = new GradientDrawable();
+                  bb.setColor(0x33888888);
+                  bb.setCornerRadius(dp(6));
+                  badge.setBackground(bb);
+                  LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  blp.bottomMargin = dp(2);
+                  col.addView(badge, blp);
+
+                  TextView headline = new TextView(a);
+                  headline.setTextSize(16);
+                  headline.setTextColor(fg);
+                  headline.setTypeface(Typeface.DEFAULT_BOLD);
+                  headline.setSingleLine(true);
+                  headline.setEllipsize(TextUtils.TruncateAt.END);
+                  headline.setText(ad.getHeadline());
+                  col.addView(headline);
+
+                  TextView body = new TextView(a);
+                  body.setTextSize(13);
+                  body.setTextColor(gray);
+                  body.setMaxLines(2);
+                  body.setEllipsize(TextUtils.TruncateAt.END);
+                  if (ad.getBody() != null) {
+                      body.setText(ad.getBody());
+                  } else {
+                      body.setVisibility(View.GONE);
+                  }
+                  col.addView(body);
+
+                  TextView cta = new TextView(a);
+                  cta.setTextSize(14);
+                  cta.setTextColor(0xFFFFFFFF);
+                  cta.setTypeface(Typeface.DEFAULT_BOLD);
+                  cta.setGravity(Gravity.CENTER);
+                  cta.setSingleLine(true);
+                  cta.setPadding(dp(16), dp(8), dp(16), dp(8));
+                  GradientDrawable cb = new GradientDrawable();
+                  cb.setColor(acc);
+                  cb.setCornerRadius(dp(18));
+                  cta.setBackground(cb);
+                  if (ad.getCallToAction() != null) {
+                      cta.setText(ad.getCallToAction());
+                  } else {
+                      cta.setVisibility(View.GONE);
+                  }
+                  row.addView(cta, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  v.addView(row, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  v.setHeadlineView(headline);
+                  v.setBodyView(body);
+                  v.setCallToActionView(cta);
+                  if (ad.getIcon() != null && ad.getIcon().getDrawable() != null) {
+                      icon.setImageDrawable(ad.getIcon().getDrawable());
+                      v.setIconView(icon);
+                  } else {
+                      icon.setVisibility(View.GONE);
+                  }
+                  v.setNativeAd(ad);
+
+                  tvHeadline = headline;
+                  tvBody = body;
+                  tvBadge = badge;
+                  tvCta = cta;
+                  bgCard = bg;
+                  bgCta = cb;
+                  cFg = fg;
+                  cGray = gray;
+                  cCard = card;
+                  cAcc = acc;
+                  NativeAd old = nativeAd;
+                  View oldView = nativeView;
+                  if (oldView != null && oldView.getParent() instanceof ViewGroup) {
+                      ((ViewGroup) oldView.getParent()).removeView(oldView);
+                  }
+                  nativeAd = ad;
+                  nativeView = v;
+                  nativeReady = true;
+                  if (old != null) {
+                      old.destroy();
+                  }
+                  invalidateLists();
+              }
+
+              private static int accent() {
+                  try {
+                      return Theme.getColor(Theme.key_chats_actionBackground);
+                  } catch (Throwable e) {
+                      return RED;
+                  }
+              }
+
+              /** Mavzu (qizil/qora/och) almashsa, karta ranglari ham almashadi. */
+              private static void applyTheme() {
+                  try {
+                      if (tvHeadline == null) {
+                          return;
+                      }
+                      int fg = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText);
+                      int gray = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText2);
+                      int card = Theme.getColor(Theme.key_windowBackgroundGray);
+                      int acc = accent();
+                      if (fg == cFg && gray == cGray && card == cCard && acc == cAcc) {
+                          return;
+                      }
+                      cFg = fg;
+                      cGray = gray;
+                      cCard = card;
+                      cAcc = acc;
+                      tvHeadline.setTextColor(fg);
+                      tvBody.setTextColor(gray);
+                      tvBadge.setTextColor(gray);
+                      bgCard.setColor(card);
+                      bgCta.setColor(acc);
+                      nativeView.invalidate();
+                  } catch (Throwable ignore) {
+                  }
+              }
+
+              // ------------------------------------------------------------------ chatlar ro'yxatiga ulash
+              private static void invalidateLists() {
+                  try {
+                      for (RecyclerView rv : new ArrayList<>(lists.keySet())) {
+                          if (rv != null) {
+                              rv.invalidateItemDecorations();
+                          }
+                      }
+                  } catch (Throwable e) {
+                      FileLog.e(e);
                   }
               }
 
@@ -2977,10 +3298,13 @@ jobs:
                   try {
                       if (v instanceof RecyclerView) {
                           RecyclerView rv = (RecyclerView) v;
-                          if (__IS_DIALOGS__) {
+                          RecyclerView.Adapter<?> a = rv.getAdapter();
+                          if (a != null && __IS_DIALOGS__) {
                               hook(rv);
                           }
-                      } else if (v instanceof ViewGroup) {
+                          return;
+                      }
+                      if (v instanceof ViewGroup) {
                           ViewGroup g = (ViewGroup) v;
                           for (int i = 0; i < g.getChildCount(); i++) {
                               scan(g.getChildAt(i));
@@ -2999,42 +3323,232 @@ jobs:
                   rv.addItemDecoration(new RecyclerView.ItemDecoration() {
                       @Override
                       public void getItemOffsets(Rect out, View view, RecyclerView parent, RecyclerView.State state) {
-                          RecyclerView.Adapter<?> adapter = parent.getAdapter();
-                          if (bannerReady && adapter != null && parent.getChildAdapterPosition(view) == BANNER_POS
-                                  && adapter.getItemCount() > BANNER_POS + 1) {
-                              out.top += AndroidUtilities.dp(58);
+                          try {
+                              int pos = parent.getChildAdapterPosition(view);
+                              RecyclerView.Adapter<?> ad = parent.getAdapter();
+                              if (ad == null || pos < 0) {
+                                  return;
+                              }
+                              int count = ad.getItemCount();
+                              if (nativeReady && pos == AD_POS && count > AD_POS + 1) {
+                                  out.top += dp(SLOT_DP);
+                              }
+                              if (bannerReady && pos == count - 1) {
+                                  out.bottom += bannerPx;
+                              }
+                          } catch (Throwable ignore) {
                           }
                       }
                   });
-                  final ViewTreeObserver.OnPreDrawListener preDraw = () -> {
-                      place(rv);
-                      return true;
+                  final ViewTreeObserver.OnPreDrawListener pd = new ViewTreeObserver.OnPreDrawListener() {
+                      @Override
+                      public boolean onPreDraw() {
+                          place(rv);
+                          return true;
+                      }
                   };
                   rv.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
                       @Override
                       public void onViewAttachedToWindow(View v) {
-                          rv.getViewTreeObserver().addOnPreDrawListener(preDraw);
-                          if (banner != null) {
-                              banner.resumeAutoRefresh();
-                          }
+                          rv.getViewTreeObserver().addOnPreDrawListener(pd);
                       }
 
                       @Override
                       public void onViewDetachedFromWindow(View v) {
-                          rv.getViewTreeObserver().removeOnPreDrawListener(preDraw);
-                          if (banner != null) {
-                              banner.pauseAutoRefresh();
-                          }
+                          rv.getViewTreeObserver().removeOnPreDrawListener(pd);
                       }
                   });
                   if (rv.isAttachedToWindow()) {
-                      rv.getViewTreeObserver().addOnPreDrawListener(preDraw);
+                      rv.getViewTreeObserver().addOnPreDrawListener(pd);
                   }
                   rv.invalidateItemDecorations();
               }
 
-              /** Bannerni ro'yxatda ochilgan bo'sh joyga qo'yadi, scroll bilan birga yuradi. */
+              /** Native kartani ajratilgan bo'sh joyga qo'yadi (har kadrda, scroll bilan birga yuradi). */
               private static void place(RecyclerView rv) {
+                  try {
+                      if (!nativeReady || nativeView == null || !(rv.getParent() instanceof FrameLayout)) {
+                          return;
+                      }
+                      FrameLayout parent = (FrameLayout) rv.getParent();
+                      RecyclerView.Adapter<?> ad = rv.getAdapter();
+                      View anchor = null;
+                      if (ad != null && ad.getItemCount() > AD_POS + 1) {
+                          for (int i = 0; i < rv.getChildCount(); i++) {
+                              View c = rv.getChildAt(i);
+                              if (rv.getChildAdapterPosition(c) == AD_POS) {
+                                  anchor = c;
+                                  break;
+                              }
+                          }
+                      }
+                      boolean owner = nativeView.getParent() == parent;
+                      if (!owner) {
+                          if (anchor == null || !rv.isShown() || parent.getTranslationX() != 0f) {
+                              return;
+                          }
+                          if (nativeView.getParent() instanceof ViewGroup) {
+                              ((ViewGroup) nativeView.getParent()).removeView(nativeView);
+                          }
+                          parent.addView(nativeView, new FrameLayout.LayoutParams(1, dp(CARD_DP), Gravity.TOP | Gravity.LEFT));
+                      }
+                      if (anchor == null) {
+                          nativeView.setVisibility(View.INVISIBLE);
+                          return;
+                      }
+                      int w = rv.getWidth() - dp(16);
+                      ViewGroup.LayoutParams lp = nativeView.getLayoutParams();
+                      if (lp != null && (lp.width != w || lp.height != dp(CARD_DP))) {
+                          lp.width = w;
+                          lp.height = dp(CARD_DP);
+                          nativeView.setLayoutParams(lp);
+                      }
+                      nativeView.setVisibility(View.VISIBLE);
+                      applyTheme();
+                      nativeView.setTranslationX(rv.getLeft() + dp(8));
+                      nativeView.setTranslationY(rv.getTop() + rv.getTranslationY() + anchor.getTop() + anchor.getTranslationY()
+                              - dp(SLOT_DP) + (dp(SLOT_DP) - dp(CARD_DP)) / 2f);
+                  } catch (Throwable ignore) {
+                  }
+              }
+          }
+          '''
+
+
+          def run():
+              test = env("ADMOB_TEST") == "1"
+              ver = env("ADMOB_SDK_VERSION", "24.9.0")
+              if test:
+                  app_id = "ca-app-pub-3940256099942544~3347511713"
+                  banner = "ca-app-pub-3940256099942544/9214589741"
+                  native = "ca-app-pub-3940256099942544/2247696110"
+                  RESULTS.append("TEST rejimi: Google test reklamalari")
+              else:
+                  # GitHub Actions Variables'dagi ID'lar ishlatiladi.
+                  # Variables bo'sh bo'lsa, quyidagi REDgram ID'lari zaxira sifatida olinadi.
+                  app_id = env("ADMOB_APP_ID", "ca-app-pub-1746687741614452~3349821010")
+                  banner = env("ADMOB_BANNER_ID", "ca-app-pub-1746687741614452/8876763250")
+                  native = env("ADMOB_NATIVE_ID", "ca-app-pub-1746687741614452/8106607067")
+              bottom = env("ADMOB_BANNER_BOTTOM_DP", "0")
+              if not re.fullmatch(r"ca-app-pub-\d{16}~\d{10}", app_id):
+                  raise RuntimeError("ADMOB_APP_ID formati noto'g'ri (ca-app-pub-XXXXXXXXXXXXXXXX~YYYYYYYYYY)")
+              for x in (banner, native):
+                  if not re.fullmatch(r"ca-app-pub-\d{16}/\d{10}", x):
+                      raise RuntimeError("Reklama bloki ID formati noto'g'ri: " + x)
+              if not re.fullmatch(r"\d{1,3}", bottom):
+                  raise RuntimeError("ADMOB_BANNER_BOTTOM_DP raqam bo'lishi kerak")
+              if not re.fullmatch(r"[0-9.]+", ver):
+                  raise RuntimeError("ADMOB_SDK_VERSION noto'g'ri")
+
+              edits = {}
+
+              # 1) gradle
+              gp = "TMessagesProj/build.gradle"
+              g = rd(gp)
+              if "play-services-ads" not in g:
+                  m = re.search(r"^dependencies\s*\{", g, re.M)
+                  if not m:
+                      raise RuntimeError("TMessagesProj/build.gradle: dependencies bloki topilmadi")
+                  g = g[:m.end()] + '\n    implementation "com.google.android.gms:play-services-ads:' + ver + '"' + g[m.end():]
+                  edits[gp] = g
+
+              # 2) manifest
+              mp = "TMessagesProj/src/main/AndroidManifest.xml"
+              t = rd(mp)
+              if "com.google.android.gms.ads.APPLICATION_ID" not in t:
+                  m = re.search(r"<application\b[^>]*>", t)
+                  if not m:
+                      raise RuntimeError("AndroidManifest: <application> topilmadi")
+                  meta = ('\n        <meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" '
+                          'android:value="' + app_id + '"/>')
+                  t = t[:m.end()] + meta + t[m.end():]
+
+              # AD_ID ruxsatini saqlash/qo'shish: AdMob reklama identifikatoridan
+              # foydalanadi. Oldingi kod bu ruxsatni o'chirib yuborayotgan edi.
+              ad_id_permission = "com.google.android.gms.permission.AD_ID"
+              ad_id_rx = re.compile(
+                  r"<uses-permission\b(?=[^>]*android:name=[\"']" + re.escape(ad_id_permission) + r"[\"'])[^>]*/>")
+              t = ad_id_rx.sub("", t)
+              manifest_open = re.search(r"<manifest\b[^>]*>", t)
+              if not manifest_open:
+                  raise RuntimeError("AndroidManifest: <manifest> tegi topilmadi")
+              t = (t[:manifest_open.end()] +
+                   '\n    <uses-permission android:name="' + ad_id_permission + '"/>' +
+                   t[manifest_open.end():])
+              edits[mp] = t
+
+              # 3) tekshiruvlar
+              bf = rd(JAVA_ROOT + "/org/telegram/ui/ActionBar/BaseFragment.java")
+              if "View getFragmentView()" not in bf or "Activity getParentActivity()" not in bf:
+                  raise RuntimeError("BaseFragment.getFragmentView/getParentActivity topilmadi")
+              rl = rd(JAVA_ROOT + "/org/telegram/ui/Components/RecyclerListView.java")
+              if "androidx.recyclerview.widget.RecyclerView" not in rl:
+                  raise RuntimeError("RecyclerListView androidx RecyclerView ishlatmaydi")
+              da = glob.glob(JAVA_ROOT + "/org/telegram/ui/Adapters/DialogsAdapter.java")
+              if da:
+                  is_dialogs = "(a instanceof org.telegram.ui.Adapters.DialogsAdapter)"
+              else:
+                  is_dialogs = '(a.getClass().getName().endsWith("DialogsAdapter"))'
+                  RESULTS.append("OGOHLANTIRISH: DialogsAdapter.java topilmadi, nom bo'yicha qidiriladi")
+
+              # 4) Java sinf
+              java = JAVA_TEMPLATE
+              java = java.replace("__BANNER_ID__", banner).replace("__NATIVE_ID__", native)
+              java = java.replace("__BOTTOM_DP__", bottom).replace("__IS_DIALOGS__", is_dialogs)
+              edits[JAVA_ROOT + "/org/telegram/messenger/RedAds.java"] = java
+
+              # 5) DialogsActivity ga ulash
+              dp_ = JAVA_ROOT + "/org/telegram/ui/DialogsActivity.java"
+              d = rd(dp_)
+              hook = "org.telegram.messenger.RedAds.attach(this);"
+              pat = re.compile(r"(public\s+void\s+onResume\s*\(\s*\)\s*\{\s*super\.onResume\(\)\s*;)")
+              ms = pat.findall(d)
+              if len(ms) == 1:
+                  d = pat.sub(lambda m: m.group(1) + "\n        " + hook, d, count=1)
+              else:
+                  old = "optionsItem = menu.addItem(4, R.drawable.ic_ab_other);"
+                  if d.count(old) != 1:
+                      raise RuntimeError("DialogsActivity: onResume (%d) ham, optionsItem (%d) ham mos kelmadi" % (len(ms), d.count(old)))
+                  d = d.replace(old, hook + "\n            " + old)
+              edits[dp_] = d
+
+              # hammasi tayyor bo'lgandan keyingina yoziladi (yarim holat bo'lmasligi uchun)
+              for p, txt in edits.items():
+                  wr(p, txt)
+              RESULTS.append("OK: gradle + manifest + RedAds.java + DialogsActivity (SDK %s)" % ver)
+
+
+          try:
+              run()
+          except Exception as e:  # noqa: BLE001
+              RESULTS.append("OGOHLANTIRISH: reklama qo'shilmadi (hech narsa o'zgarmadi): %s: %s" % (type(e).__name__, e))
+
+          print("\n=== AdMob natijalari ===")
+          for r in RESULTS:
+              print(r)
+
+          PYADS
+
+      - name: Move banner into chat list
+        run: |
+          python3 - <<'PYMOVE'
+          import re
+
+          P = "TMessagesProj/src/main/java/org/telegram/messenger/RedAds.java"
+          with open(P, encoding="utf-8") as f:
+              t = f.read()
+
+
+          def sub(pattern, new):
+              global t
+              t, n = re.subn(pattern, lambda m: new, t, flags=re.S)
+              if n != 1:
+                  raise SystemExit("XATO: %d ta mos keldi: %s" % (n, pattern))
+
+
+          METHOD = r'''private static final int BANNER_POS = 8;   // banner nechanchi chatdan oldin
+
+              private static void placeBanner(RecyclerView rv) {
                   try {
                       if (!bannerReady || banner == null || !(rv.getParent() instanceof FrameLayout)) {
                           return;
@@ -3055,31 +3569,80 @@ jobs:
                           if (banner.getParent() instanceof ViewGroup) {
                               ((ViewGroup) banner.getParent()).removeView(banner);
                           }
-                          parent.addView(banner, new FrameLayout.LayoutParams(AndroidUtilities.dp(320),
-                                  AndroidUtilities.dp(50), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+                          parent.addView(banner, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                                  ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
                       }
                       if (anchor == null) {
                           banner.setVisibility(View.INVISIBLE);
                           return;
                       }
-                      int h = AndroidUtilities.dp(50);
                       float y = rv.getTop() + rv.getTranslationY() + anchor.getTop() + anchor.getTranslationY()
-                              - h - AndroidUtilities.dp(4);
+                              - bannerPx - dp(4);
+                      // tepadagi panel yoki pastdagi menyu/tugmalar ustiga chiqsa yashiriladi
                       float minY = rv.getTop() + rv.getPaddingTop();
-                      float maxY = rv.getTop() + rv.getHeight() - Math.max(rv.getPaddingBottom(), AndroidUtilities.dp(140));
+                      float maxY = rv.getTop() + rv.getHeight() - Math.max(rv.getPaddingBottom(), dp(140));
                       banner.setTranslationY(y);
-                      banner.setVisibility(y >= minY && y + h <= maxY ? View.VISIBLE : View.INVISIBLE);
-                  } catch (Throwable e) {
-                      FileLog.e(e);
+                      banner.setVisibility(y >= minY && y + bannerPx <= maxY ? View.VISIBLE : View.INVISIBLE);
+                  } catch (Throwable ignore) {
                   }
               }
-          }
-          """
 
+              private static int dp(int v) {'''
 
-          def rd(p):
-              with open(p, encoding="utf-8") as f:
-                  return f.read()
+          # ekran pastiga qo'shishni olib tashlash
+          sub(r"FrameLayout\.LayoutParams lp = new FrameLayout\.LayoutParams\(ViewGroup\.LayoutParams\.WRAP_CONTENT,.*?(?=banner\.resume\(\);)", "")
+          # ro'yxat ichida banner uchun joy ochish
+          sub(r"pos == count - 1", "pos == BANNER_POS && count > BANNER_POS + 1")
+          sub(r"out\.bottom \+= bannerPx;", "out.top += bannerPx + dp(8);")
+          sub(r"place\(rv\);", "place(rv);\n                placeBanner(rv);")
+          sub(r"private static int dp\(int v\) \{", METHOD)
+          # native reklama matni kesilmasligi uchun
+          sub(r"body\.setMaxLines\(2\);", "body.setMaxLines(1);")
+
+          with open(P, "w", encoding="utf-8") as f:
+              f.write(t)
+          print("Banner chatlar orasiga ko'chirildi")
+          PYMOVE
+
+      - name: AdMob debug (xatoni ekranda ko'rsatish)
+        if: vars.ADS_DEBUG == '1'
+        run: |
+          python3 - <<'PYDBG'
+          P = "TMessagesProj/src/main/java/org/telegram/messenger/RedAds.java"
+          with open(P, encoding="utf-8") as f:
+              t = f.read()
+          for kind in ("banner", "native"):
+              old = 'FileLog.d("RedAds %s: " + error.getMessage());' % kind
+              if t.count(old) != 1:
+                  raise SystemExit("XATO: topilmadi: " + old)
+              new = old + ('\nandroid.widget.Toast.makeText(uiActivity, "%s xato " + error.getCode() + ": " + error.getMessage(), '
+                           'android.widget.Toast.LENGTH_LONG).show();') % kind
+              t = t.replace(old, new)
+          for anchor, msg in (("uiActivity = a;", "1: reklama kodi ishga tushdi"),
+                              ("banner.loadAd(new AdRequest.Builder().build());", "2: banner so'rovi ketdi"),
+                              ("loader.loadAd(new AdRequest.Builder().build());", "3: native so'rovi ketdi"),
+                              ("bannerReady = true;", "4: banner yuklandi"),
+                              ("nativeReady = true;", "5: native yuklandi")):
+              if t.count(anchor) != 1:
+                  raise SystemExit("XATO: topilmadi: " + anchor)
+              t = t.replace(anchor, anchor + '\nandroid.widget.Toast.makeText(uiActivity, "%s", android.widget.Toast.LENGTH_LONG).show();' % msg)
+          with open(P, "w", encoding="utf-8") as f:
+              f.write(t)
+          print("AdMob debug yoqildi")
+          PYDBG
+
+      - name: Add Unity LevelPlay banner (AdMob zaxirada)
+        env:
+          LEVELPLAY_APP_KEY: ${{ vars.LEVELPLAY_APP_KEY }}
+          LEVELPLAY_BANNER_ID: ${{ vars.LEVELPLAY_BANNER_ID }}
+          ADS_DEBUG: ${{ vars.ADS_DEBUG }}
+        run: |
+          python3 - <<'PYLP'
+          import os
+          import re
+
+          P = "TMessagesProj/src/main/java/org/telegram/messenger/RedAds.java"
+          G = "TMessagesProj/build.gradle"
 
 
           def env(k, d=""):
@@ -3091,47 +3654,212 @@ jobs:
           for v in (key, unit):
               if not re.fullmatch(r"[0-9a-z]{6,32}", v):
                   raise SystemExit("XATO: LevelPlay ID formati noto'g'ri: " + v)
+          if not os.path.exists(P):
+              raise SystemExit("XATO: RedAds.java yo'q - AdMob qadami logini ko'ring")
+          with open(P, encoding="utf-8") as f:
+              t = f.read()
+          with open(G, encoding="utf-8") as f:
+              g = f.read()
 
-          edits = {}
 
-          if os.path.exists(JAVA_ROOT + "/org/telegram/ui/Adapters/DialogsAdapter.java"):
-              is_dialogs = "rv.getAdapter() instanceof org.telegram.ui.Adapters.DialogsAdapter"
-          else:
-              is_dialogs = 'rv.getAdapter() != null && rv.getAdapter().getClass().getName().endsWith("DialogsAdapter")'
-          java = JAVA.replace("__KEY__", key).replace("__BANNER_ID__", unit)
-          java = java.replace("__DEBUG__", "true" if env("ADS_DEBUG") == "1" else "false")
-          edits[JAVA_ROOT + "/org/telegram/messenger/RedAds.java"] = java.replace("__IS_DIALOGS__", is_dialogs)
+          def sub(old, new, count=1):
+              global t
+              n = t.count(old)
+              if n != count and not (count == 0 and n > 0):
+                  raise SystemExit("XATO: %d ta topildi: %s" % (n, old))
+              t = t.replace(old, new)
 
-          gp = "TMessagesProj/build.gradle"
-          g = rd(gp)
-          m = re.search(r"^dependencies\s*\{", g, re.M)
-          if not m:
-              raise SystemExit("XATO: dependencies bloki topilmadi")
+
+          toast = ('if (uiActivity != null) android.widget.Toast.makeText(uiActivity, "Unity: " + %s, '
+                   'android.widget.Toast.LENGTH_LONG).show();') if env("ADS_DEBUG") == "1" else '// %s'
+
+          CODE = r"""private static LevelPlayBannerAdView unity;
+              private static boolean unityReady;
+              private static boolean lpStarted;
+              private static boolean lpReady;
+              private static int unityRetry;
+
+              private static void initUnity(final Activity a) {
+                  try {
+                      if (lpReady) {
+                          createUnity(a);
+                          return;
+                      }
+                      if (lpStarted) {
+                          return;
+                      }
+                      lpStarted = true;
+                      LevelPlayInitRequest req = new LevelPlayInitRequest.Builder("__KEY__").build();
+                      LevelPlay.init(a.getApplicationContext(), req, new LevelPlayInitListener() {
+                          @Override
+                          public void onInitSuccess(LevelPlayConfiguration configuration) {
+                              lpReady = true;
+                              createUnity(uiActivity);
+                          }
+
+                          @Override
+                          public void onInitFailed(LevelPlayInitError error) {
+                              FileLog.d("RedAds Unity init: " + error);
+                              __TOAST_ERR__
+                              AndroidUtilities.runOnUIThread(() -> {
+                                  lpStarted = false;
+                                  refreshBanner();
+                              }, 60000L);
+                          }
+                      });
+                  } catch (Throwable e) {
+                      FileLog.e(e);
+                  }
+              }
+
+              private static void createUnity(Activity a) {
+                  if (unity != null || a == null) {
+                      return;
+                  }
+                  try {
+                      LevelPlayBannerAdView.Config cfg = new LevelPlayBannerAdView.Config.Builder()
+                              .setAdSize(LevelPlayAdSize.BANNER)
+                              .build();
+                      unity = new LevelPlayBannerAdView(a, "__UNIT__", cfg);
+                      unity.setBannerListener(new LevelPlayBannerAdViewListener() {
+                          @Override
+                          public void onAdLoaded(LevelPlayAdInfo info) {
+                              unityReady = true;
+                              __TOAST_OK__
+                              invalidateLists();
+                          }
+
+                          @Override
+                          public void onAdLoadFailed(LevelPlayAdError error) {
+                              FileLog.d("RedAds Unity banner: " + error);
+                              __TOAST_ERR__
+                              if (!unityReady && unityRetry++ < 5) {
+                                  AndroidUtilities.runOnUIThread(() -> unity.loadAd(), 60000L);
+                              }
+                          }
+
+                          @Override
+                          public void onAdDisplayed(LevelPlayAdInfo info) { }
+
+                          public void onAdDisplayFailed(LevelPlayAdInfo info, LevelPlayAdError error) { }
+
+                          @Override
+                          public void onAdClicked(LevelPlayAdInfo info) { }
+
+                          public void onAdExpanded(LevelPlayAdInfo info) { }
+
+                          public void onAdCollapsed(LevelPlayAdInfo info) { }
+
+                          public void onAdLeftApplication(LevelPlayAdInfo info) { }
+                      });
+                      unity.setVisibility(View.INVISIBLE);
+                      unity.loadAd();
+                  } catch (Throwable e) {
+                      FileLog.e(e);
+                  }
+              }
+
+              /** Unity yuklangan bo'lsa o'sha, bo'lmasa AdMob banneri. */
+              private static View activeBanner() {
+                  if (unityReady) {
+                      return unity;
+                  }
+                  return bannerReady ? banner : null;
+              }
+
+              private static int bannerHeight() {
+                  return unityReady ? dp(50) : bannerPx;
+              }
+
+              private static void placeBanner(RecyclerView rv) {
+                  try {
+                      View view = activeBanner();
+                      if (view == null || !(rv.getParent() instanceof FrameLayout)) {
+                          return;
+                      }
+                      if (unityReady && banner != null && banner.getVisibility() != View.GONE) {
+                          banner.setVisibility(View.GONE);
+                          banner.pause();
+                      }
+                      FrameLayout parent = (FrameLayout) rv.getParent();
+                      View anchor = null;
+                      for (int i = 0; i < rv.getChildCount(); i++) {
+                          View c = rv.getChildAt(i);
+                          if (rv.getChildAdapterPosition(c) == BANNER_POS) {
+                              anchor = c;
+                              break;
+                          }
+                      }
+                      if (view.getParent() != parent) {
+                          if (anchor == null || !rv.isShown() || parent.getTranslationX() != 0f) {
+                              return;
+                          }
+                          if (view.getParent() instanceof ViewGroup) {
+                              ((ViewGroup) view.getParent()).removeView(view);
+                          }
+                          int w = unityReady ? dp(320) : ViewGroup.LayoutParams.WRAP_CONTENT;
+                          int hh = unityReady ? dp(50) : ViewGroup.LayoutParams.WRAP_CONTENT;
+                          parent.addView(view, new FrameLayout.LayoutParams(w, hh,
+                                  Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+                      }
+                      if (anchor == null) {
+                          view.setVisibility(View.INVISIBLE);
+                          return;
+                      }
+                      int h = bannerHeight();
+                      float y = rv.getTop() + rv.getTranslationY() + anchor.getTop() + anchor.getTranslationY()
+                              - h - dp(4);
+                      float minY = rv.getTop() + rv.getPaddingTop();
+                      float maxY = rv.getTop() + rv.getHeight() - Math.max(rv.getPaddingBottom(), dp(140));
+                      view.setTranslationY(y);
+                      view.setVisibility(y >= minY && y + h <= maxY ? View.VISIBLE : View.INVISIBLE);
+                  } catch (Throwable e) {
+                      FileLog.e(e);
+                  }
+              }
+
+              """
+          CODE = CODE.replace("__KEY__", key).replace("__UNIT__", unit)
+          CODE = CODE.replace("__TOAST_OK__", toast % '"banner yuklandi"').replace("__TOAST_ERR__", toast % "error")
+
+          # eski placeBanner o'rniga ikkala tarmoqni biladigan varianti
+          start = t.find("private static void placeBanner(RecyclerView rv)")
+          end = t.find("private static int dp(int v)", start)
+          if start < 0 or end < 0:
+              raise SystemExit("XATO: placeBanner topilmadi")
+          t = t[:start] + CODE + t[end:]
+
+          # ro'yxatdagi joy balandligi
+          t, n = re.subn(r"bannerReady(?=[^;{]*pos == BANNER_POS)", "(activeBanner() != null)", t)
+          if n != 1:
+              raise SystemExit("XATO: banner joyi sharti topilmadi (%d)" % n)
+          sub("out.top += bannerPx + dp(8);", "out.top += bannerHeight() + dp(8);")
+          sub("banner.resume();", "if (!unityReady) banner.resume();\n        initUnity(a);")
+          sub("} else if (banner != null) {", "} else if (banner != null) {\n                        if (unity != null) unity.setVisibility(View.GONE);")
+
+          imports = "".join("import com.unity3d.mediation.%s;\n" % c for c in (
+              "LevelPlay", "LevelPlayAdError", "LevelPlayAdInfo", "LevelPlayAdSize", "LevelPlayConfiguration",
+              "LevelPlayInitError", "LevelPlayInitListener", "LevelPlayInitRequest",
+              "banner.LevelPlayBannerAdView", "banner.LevelPlayBannerAdViewListener"))
+          sub("import org.telegram.ui.ActionBar.BaseFragment;", imports + "\nimport org.telegram.ui.ActionBar.BaseFragment;")
+
           deps = ["com.unity3d.ads-mediation:mediation-sdk:9.8.0",
                   "com.unity3d.ads-mediation:unityads-adapter:5.17.0",
                   "com.google.android.gms:play-services-appset:16.0.0",
                   "com.google.android.gms:play-services-ads-identifier:18.1.0"]
-          edits[gp] = g[:m.end()] + "".join('\n    implementation "%s"' % d for d in deps) + g[m.end():]
+          m = re.search(r"^dependencies\s*\{", g, re.M)
+          if not m:
+              raise SystemExit("XATO: dependencies bloki topilmadi")
+          g = g[:m.end()] + "".join('\n    implementation "%s"' % d for d in deps) + g[m.end():]
 
-          dp = JAVA_ROOT + "/org/telegram/ui/DialogsActivity.java"
-          d = rd(dp)
-          hook = "org.telegram.messenger.RedAds.attach(this);"
-          pat = re.compile(r"(public\s+void\s+onResume\s*\(\s*\)\s*\{\s*super\.onResume\(\)\s*;)")
-          old = "optionsItem = menu.addItem(4, R.drawable.ic_ab_other);"
-          if len(pat.findall(d)) == 1:
-              edits[dp] = pat.sub(lambda x: x.group(1) + "\n        " + hook, d)
-          elif d.count(old) == 1:
-              edits[dp] = d.replace(old, hook + "\n            " + old)
-          else:
-              raise SystemExit("XATO: DialogsActivity ichida ulash joyi topilmadi")
-
-          for p, text in edits.items():
-              with open(p, "w", encoding="utf-8") as f:
-                  f.write(text)
-          print("OK: Unity LevelPlay banner ulandi")
+          with open(P, "w", encoding="utf-8") as f:
+              f.write(t)
+          with open(G, "w", encoding="utf-8") as f:
+              f.write(g)
+          print("OK: Unity banner qo'shildi, AdMob zaxirada")
           PYLP
 
-      - name: Ensure AD_ID permission in app manifests
+      - name: Ensure AdMob AD_ID permission in app manifests
         run: |
           python3 - <<'PYADID'
           from pathlib import Path
