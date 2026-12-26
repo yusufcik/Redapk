@@ -3859,37 +3859,48 @@ jobs:
           print("OK: Unity banner qo'shildi, AdMob zaxirada")
           PYLP
 
-      - name: Ensure AdMob AD_ID permission in app manifests
+      - name: Ensure AD_ID permission in app manifests
         run: |
           python3 - <<'PYADID'
-          from pathlib import Path
+          import glob
           import re
+          from pathlib import Path
 
           permission = "com.google.android.gms.permission.AD_ID"
-          manifests = [
-              Path("TMessagesProj/src/main/AndroidManifest.xml"),
-              Path("TMessagesProj_App/src/main/AndroidManifest.xml"),
-          ]
+          rx = re.compile(
+              r"\s*<uses-permission(?:-sdk-23)?\b(?=[^>]*android:name\s*=\s*[\"']" +
+              re.escape(permission) + r"[\"'])[^>]*?(?:/>|>\s*</uses-permission(?:-sdk-23)?>)")
+
+          # 1) BARCHA manifestlardan (config/release ham) eski AD_ID qatorlarini,
+          #    shu jumladan tools:node="remove" larini olib tashlash
+          for name in glob.glob("**/AndroidManifest.xml", recursive=True):
+              if "/build/" in "/" + name:
+                  continue
+              path = Path(name)
+              text = path.read_text(encoding="utf-8")
+              hits = rx.findall(text)
+              if hits:
+                  print("Topildi:", name, [h.strip() for h in hits])
+                  path.write_text(rx.sub("", text), encoding="utf-8")
+
+          # 2) toza ruxsatni qo'shish
           found = 0
-          for path in manifests:
+          for name in ["TMessagesProj/src/main/AndroidManifest.xml",
+                       "TMessagesProj_App/src/main/AndroidManifest.xml",
+                       "TMessagesProj/config/release/AndroidManifest.xml"]:
+              path = Path(name)
               if not path.exists():
-                  print("Manifest topilmadi, o'tkazildi:", path)
                   continue
               text = path.read_text(encoding="utf-8")
-              # Avval tools:node=remove bilan belgilangan AD_ID qatorini ham olib tashlaymiz.
-              rx = re.compile(
-                  r"\s*<uses-permission(?:-sdk-23)?\b(?=[^>]*android:name=[\"']" +
-                  re.escape(permission) + r"[\"'])[^>]*/>")
-              text = rx.sub("", text)
               opening = re.search(r"<manifest\b[^>]*>", text)
               if not opening:
-                  raise SystemExit("XATO: manifest tegi topilmadi: " + str(path))
+                  continue
               text = (text[:opening.end()] +
                       '\n    <uses-permission android:name="' + permission + '"/>' +
                       text[opening.end():])
               path.write_text(text, encoding="utf-8")
               found += 1
-              print("AD_ID ruxsati qo'shildi:", path)
+              print("AD_ID ruxsati qo'shildi:", name)
           if found == 0:
               raise SystemExit("XATO: hech bir app manifest topilmadi")
           PYADID
@@ -3925,6 +3936,17 @@ jobs:
           ./gradlew :TMessagesProj_App:bundleAfatRelease \
             --stacktrace \
             --no-daemon
+
+      - name: Verify AD_ID permission in AAB
+        run: |
+          AAB=$(find TMessagesProj_App/build/outputs/bundle -name "*.aab" | head -n 1)
+          [ -n "$AAB" ] || { echo "AAB fayl topilmadi"; exit 1; }
+          if ! unzip -p "$AAB" base/manifest/AndroidManifest.xml | grep -aq "com.google.android.gms.permission.AD_ID"; then
+            echo "XATO: AAB ichida AD_ID ruxsati yo'q"
+            find TMessagesProj_App/build -name "manifest-merger-*report.txt" -exec grep -n -A6 "permission.AD_ID" {} + | head -60
+            exit 1
+          fi
+          echo "AD_ID ruxsati bor - OK"
 
       - name: Verify minSdkVersion
         run: |
