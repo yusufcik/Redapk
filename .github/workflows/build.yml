@@ -2759,7 +2759,7 @@ jobs:
         run: |
           # Play Console'dagi oldingi 100699 kodidan yuqori bo'lishi uchun
           # yangi versiyalar 200000 dan boshlanadi.
-          NEW_CODE=$((200000 + GITHUB_RUN_NUMBER))
+          NEW_CODE=$((2100000 + GITHUB_RUN_NUMBER))
           echo "Eski:"
           grep -n "APP_VERSION_CODE" gradle.properties || true
 
