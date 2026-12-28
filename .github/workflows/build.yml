@@ -2759,7 +2759,7 @@ jobs:
         run: |
           # Play Console'dagi oldingi 100699 kodidan yuqori bo'lishi uchun
           # yangi versiyalar 200000 dan boshlanadi.
-          NEW_CODE=$((2100000 + GITHUB_RUN_NUMBER))
+          NEW_CODE=$((200000 + GITHUB_RUN_NUMBER))
           echo "Eski:"
           grep -n "APP_VERSION_CODE" gradle.properties || true
 
@@ -3858,6 +3858,252 @@ jobs:
               f.write(g)
           print("OK: Unity banner qo'shildi, AdMob zaxirada")
           PYLP
+
+      - name: Add rewarded ad for hats
+        env:
+          ADMOB_REWARD_ID: ${{ vars.ADMOB_REWARD_ID }}
+          ADMOB_TEST: ${{ vars.ADMOB_TEST }}
+        run: |
+          python3 - <<'PYRW'
+          import os
+          import re
+
+          d = "TMessagesProj/src/main/java/org/telegram/messenger/"
+          unit = (os.environ.get("ADMOB_REWARD_ID") or "").strip() or "ca-app-pub-1746687741614452/9421167082"
+          if (os.environ.get("ADMOB_TEST") or "").strip() == "1":
+              unit = "ca-app-pub-3940256099942544/5224354917"
+
+          JAVA = r"""package org.telegram.messenger;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Context;
+          import android.content.ContextWrapper;
+          import android.content.DialogInterface;
+          import android.content.SharedPreferences;
+          import android.os.SystemClock;
+          import android.view.View;
+          import android.widget.Toast;
+
+          import com.google.android.gms.ads.AdError;
+          import com.google.android.gms.ads.AdRequest;
+          import com.google.android.gms.ads.FullScreenContentCallback;
+          import com.google.android.gms.ads.LoadAdError;
+          import com.google.android.gms.ads.OnUserEarnedRewardListener;
+          import com.google.android.gms.ads.rewarded.RewardItem;
+          import com.google.android.gms.ads.rewarded.RewardedAd;
+          import com.google.android.gms.ads.rewarded.RewardedAdLoadCallback;
+
+          /** REDgram: shapka uchun mukofotli reklama. Birinchi shapka bepul. */
+          public class RedReward {
+
+              private static final String UNIT = "__UNIT__";
+              private static final int WAIT_SECONDS = 15;
+
+              private static RewardedAd ad;
+              private static long adTime;
+              private static boolean loading;
+              private static long lastRequest;
+              private static boolean busy;
+
+              private static SharedPreferences prefs() {
+                  return ApplicationLoader.applicationContext.getSharedPreferences("redgram_reward", Context.MODE_PRIVATE);
+              }
+
+              public static boolean needsAd(int currentHat, int newHat) {
+                  return newHat > 0 && newHat != currentHat && prefs().getBoolean("free_used", false);
+              }
+
+              public static void markFreeUsed(int currentHat, int newHat) {
+                  if (newHat > 0 && newHat != currentHat) {
+                      prefs().edit().putBoolean("free_used", true).apply();
+                  }
+              }
+
+              public static void preload(Context context) {
+                  if (prefs().getBoolean("free_used", false)) {
+                      load();
+                  }
+              }
+
+              private static boolean ready() {
+                  return ad != null && SystemClock.elapsedRealtime() - adTime < 55 * 60 * 1000L;
+              }
+
+              private static void load() {
+                  if (loading || ready()) {
+                      return;
+                  }
+                  loading = true;
+                  lastRequest = SystemClock.elapsedRealtime();
+                  try {
+                      RewardedAd.load(ApplicationLoader.applicationContext, UNIT, new AdRequest.Builder().build(),
+                              new RewardedAdLoadCallback() {
+                                  @Override
+                                  public void onAdLoaded(RewardedAd loaded) {
+                                      loading = false;
+                                      ad = loaded;
+                                      adTime = SystemClock.elapsedRealtime();
+                                  }
+
+                                  @Override
+                                  public void onAdFailedToLoad(LoadAdError error) {
+                                      loading = false;
+                                      ad = null;
+                                      FileLog.d("RedReward: " + error.getMessage());
+                                  }
+                              });
+                  } catch (Throwable e) {
+                      loading = false;
+                      FileLog.e(e);
+                  }
+              }
+
+              private static Activity activityOf(Context context) {
+                  while (context instanceof ContextWrapper) {
+                      if (context instanceof Activity) {
+                          return (Activity) context;
+                      }
+                      context = ((ContextWrapper) context).getBaseContext();
+                  }
+                  return org.telegram.ui.LaunchActivity.instance;
+              }
+
+              /** granted faqat reklama oxirigacha ko'rilganda ishlaydi. */
+              public static void request(Context context, final Runnable granted) {
+                  final Activity activity = activityOf(context);
+                  if (activity == null || busy) {
+                      return;
+                  }
+                  busy = true;
+                  final AlertDialog dialog = new AlertDialog.Builder(activity)
+                          .setTitle("Shapka uchun reklama")
+                          .setMessage("Reklama qidirilmoqda... " + WAIT_SECONDS)
+                          .setPositiveButton("Qayta urinib ko'rish", (DialogInterface.OnClickListener) null)
+                          .setNegativeButton("Bekor qilish", (DialogInterface.OnClickListener) null)
+                          .setCancelable(false)
+                          .create();
+                  dialog.show();
+                  final View retry = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                  final long[] start = new long[1];
+                  final boolean[] closed = new boolean[1];
+
+                  final Runnable tick = new Runnable() {
+                      @Override
+                      public void run() {
+                          if (closed[0]) {
+                              return;
+                          }
+                          if (activity.isFinishing() || !dialog.isShowing()) {
+                              closed[0] = true;
+                              busy = false;
+                              return;
+                          }
+                          if (ready()) {
+                              closed[0] = true;
+                              dialog.dismiss();
+                              show(activity, granted);
+                              return;
+                          }
+                          long passed = SystemClock.elapsedRealtime() - start[0];
+                          if (passed >= WAIT_SECONDS * 1000L) {
+                              dialog.setMessage("Reklama topilmadi");
+                              retry.setVisibility(View.VISIBLE);
+                              return;
+                          }
+                          // javob "reklama yo'q" bo'lsa, 5 soniyadan keyin yana so'raymiz
+                          if (!loading && SystemClock.elapsedRealtime() - lastRequest >= 5000L) {
+                              load();
+                          }
+                          dialog.setMessage("Reklama qidirilmoqda... " + (WAIT_SECONDS - passed / 1000));
+                          AndroidUtilities.runOnUIThread(this, 250);
+                      }
+                  };
+
+                  final Runnable search = () -> {
+                      start[0] = SystemClock.elapsedRealtime();
+                      retry.setVisibility(View.GONE);
+                      load();
+                      tick.run();
+                  };
+                  retry.setOnClickListener(v -> search.run());
+                  dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(v -> {
+                      closed[0] = true;
+                      busy = false;
+                      dialog.dismiss();
+                  });
+                  search.run();
+              }
+
+              private static void show(Activity activity, final Runnable granted) {
+                  final RewardedAd current = ad;
+                  ad = null;
+                  final boolean[] earned = new boolean[1];
+                  current.setFullScreenContentCallback(new FullScreenContentCallback() {
+                      @Override
+                      public void onAdDismissedFullScreenContent() {
+                          busy = false;
+                          if (earned[0]) {
+                              granted.run();
+                          } else {
+                              toast("Reklama oxirigacha ko'rilmadi, shapka o'zgarmadi");
+                          }
+                          load();
+                      }
+
+                      @Override
+                      public void onAdFailedToShowFullScreenContent(AdError error) {
+                          busy = false;
+                          toast("Reklama ochilmadi, qayta urinib ko'ring");
+                      }
+                  });
+                  current.show(activity, new OnUserEarnedRewardListener() {
+                      @Override
+                      public void onUserEarnedReward(RewardItem item) {
+                          earned[0] = true;
+                      }
+                  });
+              }
+
+              private static void toast(String text) {
+                  Toast.makeText(ApplicationLoader.applicationContext, text, Toast.LENGTH_LONG).show();
+              }
+          }
+          """
+
+          p = d + "RedHatPickerDialog.java"
+          if not os.path.exists(p):
+              raise SystemExit("XATO: RedHatPickerDialog.java yo'q - shapka qadami logini ko'ring")
+          with open(p, encoding="utf-8") as f:
+              t = f.read()
+
+          new = """final int picked = selectedHat;
+          final int before = RedHats.getHat(dialogId);
+          Runnable apply = () -> {
+              RedReward.markFreeUsed(before, picked);
+              RedHats.setHat(dialogId, picked);
+              if (onDone != null) {
+                  onDone.run();
+              }
+              dialog.dismiss();
+          };
+          if (RedReward.needsAd(before, picked)) {
+              RedReward.request(ctx, apply);
+          } else {
+              apply.run();
+          }"""
+          t, n = re.subn(r"RedHats\.setHat\(dialogId, selectedHat\);\s*if \(onDone != null\) \{\s*onDone\.run\(\);\s*\}\s*dialog\.dismiss\(\);",
+                         lambda m: new, t)
+          if n != 1 or t.count("dialog.show();") != 1:
+              raise SystemExit("XATO: shapka menyusida ulash joyi topilmadi")
+          t = t.replace("dialog.show();", "dialog.show();\n        RedReward.preload(ctx);")
+
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(t)
+          with open(d + "RedReward.java", "w", encoding="utf-8") as f:
+              f.write(JAVA.replace("__UNIT__", unit))
+          print("OK: shapka uchun mukofotli reklama ulandi")
+          PYRW
 
       - name: Ensure AD_ID permission in app manifests
         run: |
